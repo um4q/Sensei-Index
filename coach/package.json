@@ -1,0 +1,14 @@
+{
+  "name": "coach",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Coach: an installable, offline home training app (PWA). Plain static files, no build step.",
+  "scripts": {
+    "test": "node --test tests/logic.test.js tests/backup.test.js && node tests/e2e.js",
+    "test:unit": "node --test tests/logic.test.js tests/backup.test.js",
+    "test:e2e": "node tests/e2e.js",
+    "serve": "python3 -m http.server 8080",
+    "build:standalone": "python3 tools/build_standalone.py",
+    "icons": "python3 tools/make_icons.py"
+  }
+}

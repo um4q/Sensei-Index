@@ -1,0 +1,64 @@
+{
+  "app": "coach",
+  "format": 1,
+  "exportedAt": "2026-10-20T08:00:00.000Z",
+  "source": "synthetic test fixture",
+  "profile": {
+    "startDate": "2026-10-05",
+    "fullStart": "2026-10-19",
+    "startWeightLb": 160,
+    "mode": "maintain",
+    "heightCm": null,
+    "age": null,
+    "sex": null,
+    "activity": "low",
+    "stepLb": 5,
+    "dumbbellMaxLb": 60,
+    "reminderTime": "18:30",
+    "equipment": "Test rack",
+    "history": "",
+    "unknownProfileKey": "ignored",
+    "targets": {
+      "Dumbbell fly": { "w": 15, "why": "Synthetic target", "date": "2026-10-19" }
+    }
+  },
+  "sessions": [
+    {
+      "date": "2026-10-05",
+      "workout": "Push A",
+      "entries": [
+        { "ex": "Dumbbell bench press", "sets": [ { "w": 30, "r": 10 }, { "w": 30, "r": 9 }, { "w": 30, "r": 8 } ] },
+        { "ex": "Lateral raise", "sets": [ { "w": 10, "r": 15 }, { "w": 10, "r": 14 } ] }
+      ]
+    },
+    {
+      "date": "2026-10-12",
+      "workout": "Push A",
+      "updatedAt": 1791900000000,
+      "entries": [
+        { "ex": "Dumbbell bench press", "sets": [ { "w": 35, "r": 8, "t": 1791800000000 }, { "w": 35, "r": 7 } ] }
+      ]
+    },
+    {
+      "date": "2026-10-07",
+      "workout": "Pull A",
+      "entries": [
+        { "ex": "Pull-ups", "sets": [ { "w": 0, "r": 5 }, { "w": 0, "r": 4 } ] }
+      ]
+    },
+    { "date": "not-a-date", "workout": "Push A", "entries": [] }
+  ],
+  "bodyweight": [
+    { "date": "2026-10-05", "lb": 160 },
+    { "date": "2026-10-12", "lb": 160.6 },
+    { "date": "2026-10-19", "lb": 161.2 }
+  ],
+  "measurements": [
+    { "date": "2026-10-05", "armFlexL": 33.5, "armFlexR": 33.8, "waist": 80, "chest": 95 }
+  ],
+  "food": [
+    { "date": "2026-10-18", "kcal": 2400, "protein": 140 },
+    { "date": "2026-10-19", "kcal": 2550, "protein": null }
+  ],
+  "extraTopLevelKey": { "ignored": true }
+}
