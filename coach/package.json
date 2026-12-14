@@ -1,6 +1,6 @@
 {
   "name": "coach",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Coach: an installable, offline home training app (PWA). Plain static files, no build step.",
   "scripts": {

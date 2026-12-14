@@ -1,10 +1,10 @@
-/* Coach v1.0.0 - service worker.
+/* Coach v1.1.0 - service worker.
  * Precaches the whole app shell, serves same-origin GETs cache-first, never touches cross-origin requests.
  * A new version waits until the page asks it to take over (the "Update ready" toast posts SKIP_WAITING).
  * All paths are relative to this file, so the app works from any sub-path.
  */
 "use strict";
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const CACHE = "coach-v" + VERSION;
 const SHELL = [
   "./",

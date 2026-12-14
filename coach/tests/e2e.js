@@ -15,6 +15,10 @@
  *   COACH_BACKUP_EXPECT  optional expected counts for COACH_BACKUP as "sessions,bodyweight,measurements,targets"
  *   COACH_E2E_OUT        folder for failure screenshots (default: <os tmp>/coach-e2e)
  *   PYTHON               Python executable for the server (default python3)
+ *
+ * The update check from the real Coach 1.0.0 takes that release from git history (git archive into a temp folder),
+ * serves it from a second, in-process server on a free port, then swaps in this folder. Without git or that commit
+ * it prints a SKIP line instead.
  */
 "use strict";
 const {spawn} = require("node:child_process");
@@ -90,7 +94,7 @@ for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { stopServer(); p
 
 // ---------------------------------------------------------------------------- browser helpers
 let browser;
-async function phone({width = 390, height = 844, colorScheme = "light", label = "phone", serviceWorkers = "allow", time = NOW} = {}){
+async function phone({width = 390, height = 844, colorScheme = "light", label = "phone", serviceWorkers = "allow", time = NOW, origin = ORIGIN} = {}){
   const ctx = await browser.newContext({viewport: {width, height}, isMobile: true, hasTouch: true, deviceScaleFactor: 1, locale: "en-US",
     timezoneId: TZ, colorScheme, acceptDownloads: true, serviceWorkers});
   await ctx.clock.install({time});
@@ -102,7 +106,7 @@ async function phone({width = 390, height = 844, colorScheme = "light", label = 
       sm.persisted = function(){ return Promise.resolve(false); };
       sm.persist = function(){ window.__persistCalls++; return orig ? orig.call(this) : Promise.resolve(false); }; } catch (_){}
   });
-  ctx.on("request", r => { const u = r.url(); if (!u.startsWith(ORIGIN + "/") && !/^(data|blob|about):/.test(u)) foreign.add(u); });
+  ctx.on("request", r => { const u = r.url(); if (!u.startsWith(origin + "/") && !/^(data|blob|about):/.test(u)) foreign.add(u); });
   const page = await ctx.newPage();
   watch(page, label);
   currentPage = page;
@@ -165,7 +169,12 @@ async function fileFromChooser(page, clickSel, file){
 async function importBuffer(page, name, text){ await page.setInputFiles("#importFile", {name, mimeType: "application/json", buffer: Buffer.from(text)}); }
 async function sheetKV(page){ return page.$$eval(".sheet dl.kv dt", dts => Object.fromEntries(dts.map(dt => [dt.textContent.trim(), dt.nextElementSibling ? dt.nextElementSibling.textContent.trim() : ""]))); }
 async function openSettings(page){ await page.click("#settingsBtn"); await page.waitForSelector(".sheet #setForm"); }
-async function closeSheet(page){ await page.click(".sheet [data-close]"); await page.waitForSelector(".sheet-back", {state: "detached"}); }
+/** Close the open sheet and wait until its history entry is gone too (the app drops it with history.back() on the next
+ *  tick; a reload or navigation issued before that lands would be aborted). */
+async function closeSheet(page){
+  await page.click(".sheet [data-close]"); await page.waitForSelector(".sheet-back", {state: "detached"});
+  await until(() => page.evaluate(() => !document.querySelector(".sheet-back") && !(history.state && history.state.coachSheet)), "the sheet's history entry to go");
+}
 async function exportBackup(page, withPhotos){
   await openSettings(page);
   if (withPhotos) await page.check("#sPhotos"); else await page.uncheck("#sPhotos");
@@ -198,6 +207,208 @@ async function seed(page, d){
 }
 const coachKeys = page => page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith("coach.v1.")).sort());
 const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets: [{w, r, t: 1}]}], updatedAt: 1});
+
+// ---------------------------------------------------------------------------- body diagram ("Measurement map", 1.1.0)
+const MAP_IDS = ["neck", "shoulders", "chest", "armFlex", "armRel", "waist", "thigh", "calf"];
+const MAP_LEFT = ["shoulders", "armFlex", "waist", "thigh", "calf"], MAP_RIGHT = ["neck", "chest", "armRel"];
+const MAP_SIZES = [[320, 568], [360, 740], [375, 667], [390, 844], [414, 896], [430, 932], [568, 320]];
+/** A site's accessible name as the spec words it, e.g. "Arm flexed, 29.4 cm, up 1.2 since start" (from a bodyMap() site). */
+function mapLabel(s){
+  if (s.value == null) return `${s.label}, not measured yet`;
+  const c = s.change == null ? "" : s.change > 0 ? `, up ${C.fmt1(s.change)} since start` : s.change < 0 ? `, down ${C.fmt1(-s.change)} since start` : ", no change since start";
+  return `${s.label}, ${C.fmt1(s.value)} cm${c}`;
+}
+/** What each site button shows: [id, tag, name, big value, change or null, small line or null, aria-label, aria-pressed]. */
+const mapSites = page => page.$$eval(".bm .bm-site", bs => bs.map(b => {
+  const t = sel => { const e = b.querySelector(sel); return e ? e.textContent.replace(/\s+/g, " ").trim() : null; };
+  return [b.id.replace(/^bm-/, ""), `${b.tagName.toLowerCase()} ${b.type}`, t(".bm-name"), t(".bm-val b"), t(".bm-val .bm-chg"), t(".bm-sub"), b.getAttribute("aria-label"), b.getAttribute("aria-pressed")];
+}));
+const mapEst = page => page.$$eval(".bm .bm-est dl > div", ds => ds.map(d => [d.querySelector("dt").textContent.trim(), d.querySelector("dd b").textContent.trim(), d.querySelector(".bm-chg") ? d.querySelector(".bm-chg").textContent.trim() : null]));
+const pressedSites = page => page.$$eval(".bm .bm-site[aria-pressed=true]", bs => bs.map(b => b.id.replace(/^bm-/, "")));
+const setTheme = (page, th) => page.evaluate(th => { if (th) document.documentElement.setAttribute("data-theme", th); else document.documentElement.removeAttribute("data-theme"); }, th);
+/** Layout problems of the map at the current size: overlaps, labels outside the panel, text spilling, small targets, small
+ *  text, a small line's first word apart from its value, stacked rows out of line. spaced: the reader's text spacing is
+ *  on, so a small line may break inside when it can't fit on one line. */
+function mapLayout(page, {spaced = false} = {}){
+  return page.evaluate(spaced => {
+    const out = [];
+    const R = el => el.getBoundingClientRect();
+    const inter = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const inside = (a, b) => a.left >= b.left - 0.5 && a.right <= b.right + 0.5 && a.top >= b.top - 0.5 && a.bottom <= b.bottom + 0.5;
+    const bm = document.querySelector(".bm"), panel = bm.closest(".panel"), ps = getComputedStyle(panel), pr = R(panel);
+    const P = {left: pr.left + parseFloat(ps.borderLeftWidth) + parseFloat(ps.paddingLeft), right: pr.right - parseFloat(ps.borderRightWidth) - parseFloat(ps.paddingRight), top: pr.top, bottom: pr.bottom};
+    const fig = bm.querySelector(".bm-fig"), F = R(fig);
+    const stacked = getComputedStyle(fig).position === "static";
+    const head = R(bm.querySelector(".bm-head")), note = R(bm.querySelector("#bmNote"));
+    const bands = [...bm.querySelectorAll(".bm-band")].map(R);
+    const labels = [...bm.querySelectorAll(".bm-site, .bm-est")];
+    const name = el => el.id || el.className;
+    // across: the text's own glyph boxes (a block is as wide as its label whatever the text does); down: its line boxes
+    // (a fallback glyph such as "—" can be a little taller than the line it sits in)
+    const glyphs = el => { const r = document.createRange(); r.selectNodeContents(el); return [...r.getClientRects()].filter(x => x.width && x.height); };
+    const textBox = el => { const els = [...el.querySelectorAll(".bm-name, .bm-val b, .bm-chg, .bm-sub, dt, dd b")], gs = els.flatMap(glyphs), rs = els.map(R).filter(r => r.width && r.height);
+      return {left: Math.min(...gs.map(r => r.left)), right: Math.max(...gs.map(r => r.right)), top: Math.min(...rs.map(r => r.top)), bottom: Math.max(...rs.map(r => r.bottom))}; };
+    const words = el => { const out = [], tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n; (n = tw.nextNode());) for (const m of n.data.matchAll(/\S+/g)){ const r = document.createRange(); r.setStart(n, m.index); r.setEnd(n, m.index + m[0].length);
+        const c = r.getClientRects()[0]; if (c) out.push({w: m[0], top: Math.round(c.top)}); }
+      return out; };
+    if (!(F.width > 100 && F.height > 200)) out.push(`figure is ${Math.round(F.width)}x${Math.round(F.height)}`);
+    if (!inside(F, P)) out.push("figure leaves the panel");
+    labels.forEach((a, i) => {
+      const ra = R(a), ta = textBox(a);
+      if (!inside(ra, P)) out.push(`${name(a)} leaves the panel`);
+      if (!inside(ta, ra)) out.push(`${name(a)} text spills out of its box`);
+      if (inter(ra, head) || inter(ra, note)) out.push(`${name(a)} overlaps the header or the note`);
+      if (inter(stacked ? ra : ta, F)) out.push(`${name(a)} overlaps the figure`);
+      if (bands.some(b => inter(ta, b))) out.push(`${name(a)} text overlaps a tape band`);
+      labels.forEach((b, j) => { if (j > i && inter(ra, R(b))) out.push(`${name(a)} overlaps ${name(b)}`); });
+      if (a.matches(".bm-site") && (ra.height < 44 - 0.5 || ra.width < 44 - 0.5)) out.push(`${name(a)} is ${Math.round(ra.width)}x${Math.round(ra.height)} px`);
+      // "Nipples 20.3 +0.2", "L 33.9 · R —": the first word stays on the line of its value (a wrap may move what follows)
+      const sub = a.querySelector(".bm-sub"), ws = sub ? words(sub) : [];
+      if (!spaced && ws.length > 1 && ws[0].top !== ws[1].top) out.push(`${name(a)}: "${ws[0].w}" is on a line of its own, apart from "${ws[1].w}"`);
+    });
+    for (const el of bm.querySelectorAll("*")){
+      if (el.closest("svg") || el.closest(".sr-only")) continue;
+      if (![...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) continue;
+      const fs = parseFloat(getComputedStyle(el).fontSize); if (fs < 11) out.push(`${fs}px text "${el.textContent.trim().slice(0, 20)}"`);
+    }
+    // columns: left sites left of the figure, right sites and the estimates right of it, each column top to bottom
+    if (!stacked){
+      const col = (ids, left) => { let y = -Infinity; for (const id of ids){ const r = R(document.getElementById("bm-" + id));
+        if (left ? r.right > F.left + 0.5 : r.left < F.right - 0.5) out.push(`${id} is on the wrong side`);
+        if (r.top < y - 0.5) out.push(`${id} is out of order`); y = r.bottom; } return y; };
+      col(["shoulders", "armFlex", "waist", "thigh", "calf"], true);
+      const below = col(["neck", "chest", "armRel"], false);
+      const est = R(bm.querySelector(".bm-est")); if (est.top < below - 0.5 || est.left < F.right - 0.5) out.push("the estimates aren't below the right column");
+    } else {
+      const lefts = new Set([...bm.querySelectorAll(".bm-site")].map(b => Math.round(R(b).left)));
+      if (lefts.size !== 2) out.push(`stacked list has ${lefts.size} columns`);
+      if ([...bm.querySelectorAll(".bm-site")].some(b => R(b).top < F.bottom - 0.5)) out.push("stacked list starts above the figure's bottom");
+      // each row reads as a row: the two names on one line, whichever site has a small line under it
+      const rows = new Map();
+      for (const b of bm.querySelectorAll(".bm-site")){ const k = Math.round(R(b).top); rows.set(k, [...(rows.get(k) || []), b]); }
+      for (const row of rows.values()){ const tops = row.map(b => R(b.querySelector(".bm-name")).top);
+        if (Math.max(...tops) - Math.min(...tops) > 0.5) out.push(`stacked row ${row.map(name).join(" / ")}: names ${(Math.max(...tops) - Math.min(...tops)).toFixed(1)} px apart`); }
+    }
+    return {stacked, issues: out};
+  }, spaced);
+}
+/** Select two sites in turn: no text in the map may move (the selected look must not shift the layout). */
+async function mapShift(page){
+  const pos = () => page.evaluate(() => { const M = document.querySelector(".bmap").getBoundingClientRect(), out = {};
+    for (const el of document.querySelectorAll(".bm .bm-name, .bm .bm-val b, .bm .bm-sub, .bm-est dd b")){ const r = el.getBoundingClientRect();
+      out[`${el.closest("[id]").id} ${el.className || el.tagName}`] = `${(r.left - M.left).toFixed(1)},${(r.top - M.top).toFixed(1)}`; }
+    return out; });
+  const out = [];
+  for (const id of ["thigh", "chest", "armFlex"]){
+    const a = await pos();
+    await page.click(`#bm-${id}`); await until(async () => (await page.getAttribute(`#bm-${id}`, "aria-pressed")) === "true", `${id} selected`);
+    const b = await pos();
+    for (const k of Object.keys(a)) if (a[k] !== b[k]) out.push(`selecting ${id} moves ${k} from ${a[k]} to ${b[k]}`);
+  }
+  return out;
+}
+/** WCAG 2.1 text spacing (1.4.12): what a reader's override sets, all at once. */
+const TEXT_SPACING = "*{line-height:1.5!important;letter-spacing:.12em!important;word-spacing:.16em!important} p{margin-bottom:2em!important}";
+/** Select each site and check its leader line: it starts at the figure's edge level with the label and ends on a dot on that site's band. */
+async function mapLeads(page){
+  const out = [];
+  for (const id of MAP_IDS){
+    await page.click(`#bm-${id}`);
+    await until(async () => (await page.getAttribute(`#bm-${id}`, "aria-pressed")) === "true", `${id} selected`);
+    out.push(...await page.evaluate(id => {
+      const issues = [];
+      const btn = document.getElementById("bm-" + id), B = btn.getBoundingClientRect(), F = document.querySelector(".bm-fig").getBoundingClientRect();
+      const leads = [...document.querySelectorAll(".bm-lead.on")], dots = [...document.querySelectorAll(".bm-dot.on")], bands = [...document.querySelectorAll(".bm-band.on")];
+      if (leads.length !== 1 || dots.length !== 1 || !bands.length) return [`${id}: ${leads.length} lines, ${dots.length} dots and ${bands.length} bands marked selected`];
+      const scr = (el, x, y) => new DOMPoint(x, y).matrixTransform(el.getScreenCTM());
+      const L = leads[0], D = dots[0];
+      const a = scr(L, L.x1.baseVal.value, L.y1.baseVal.value), z = scr(L, L.x2.baseVal.value, L.y2.baseVal.value), d = scr(D, D.cx.baseVal.value, D.cy.baseVal.value);
+      if (Math.hypot(z.x - d.x, z.y - d.y) > 0.5) issues.push(`${id}: the line doesn't end on its dot`);
+      if (d.x < F.left || d.x > F.right || d.y < F.top || d.y > F.bottom) issues.push(`${id}: the dot is outside the figure`);
+      let best = Infinity;
+      for (const b of bands){ const len = b.getTotalLength(); for (let i = 0; i <= 100; i++){ const p = b.getPointAtLength(len * i / 100), q = scr(b, p.x, p.y); best = Math.min(best, Math.hypot(q.x - d.x, q.y - d.y)); } }
+      if (best > 2) issues.push(`${id}: the dot is ${best.toFixed(1)} px from its own band`);
+      const left = btn.classList.contains("l"), edge = left ? F.left : F.right;
+      if (Math.abs((left ? B.right : B.left) - edge) > 2) issues.push(`${id}: the label isn't next to the figure`);
+      const t = Math.max(0, Math.min(1, (edge - a.x) / (z.x - a.x))), y = a.y + (z.y - a.y) * t;
+      if (y < B.top || y > B.bottom) issues.push(`${id}: the line enters the figure at y ${y.toFixed(0)}, beside but not level with its label (${B.top.toFixed(0)}-${B.bottom.toFixed(0)})`);
+      if (left ? d.x <= edge : d.x >= edge) issues.push(`${id}: the line runs away from the figure`);
+      return issues;
+    }, id));
+  }
+  return out;
+}
+/** Contrast of every piece of text in the map against what is behind it (WCAG ratio), and of the tape bands against the figure. */
+function mapContrast(page){
+  return page.evaluate(() => {
+    const lum = c => { const v = c.match(/[\d.]+/g).slice(0, 3).map(Number).map(x => x / 255).map(x => x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+    const cr = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+    const solid = c => c && !/^rgba\(.*,\s*0\)$/.test(c) && c !== "transparent";
+    const bgOf = el => { for (let e = el; e; e = e.parentElement){ const c = getComputedStyle(e).backgroundColor; if (solid(c)) return c; } return getComputedStyle(document.body).backgroundColor; };
+    const out = [];
+    for (const el of document.querySelectorAll(".bm *")){
+      if (el.closest("svg") || el.closest(".sr-only")) continue;
+      if (![...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) continue;
+      const cs = getComputedStyle(el), fs = parseFloat(cs.fontSize), bold = Number(cs.fontWeight) >= 700;
+      const need = fs >= 24 || (bold && fs >= 18.66) ? 3 : 4.5, r = cr(cs.color, bgOf(el));
+      out.push({text: el.textContent.trim().slice(0, 24), cls: el.className || el.tagName, r, need});
+    }
+    const body = getComputedStyle(document.querySelector(".bm-body")).fill;
+    for (const b of document.querySelectorAll(".bm-band")) out.push({text: "tape band", cls: b.getAttribute("class"), r: cr(getComputedStyle(b).stroke, body), need: 3});
+    return out;
+  });
+}
+/** Synthetic measurements over four dates (keys missing on some dates), neck and waist on two of them. */
+const MAP_PROFILE = {startDate: "2026-11-02", fullStart: "2026-11-16", startWeightLb: 150, mode: "bulk", heightCm: 177.8, age: 30, sex: "male", activity: "moderate", stepLb: 2.5, dumbbellMaxLb: null, reminderTime: "17:00", targets: {}};
+const MAP_MEAS = [
+  {date: "2026-11-02", armFlexL: 33.0, armFlexR: 33.2, armRelL: 30.1, armRelR: 30.3, chest: 95.0, nipple: 20.1, shoulders: 112.0, waist: 88.9, neck: 38.1, thighR: 55.4, calfL: 36.0, calfR: 36.2, updatedAt: 1},
+  {date: "2026-11-16", armFlexL: 33.4, armFlexR: 33.5, waist: 87.6, chest: 95.8, updatedAt: 1},
+  {date: "2026-11-30", armFlexL: 33.9, thighL: 55.9, calfR: 36.6, updatedAt: 1},
+  {date: "2026-12-07", armRelL: 30.6, armRelR: 30.9, waist: 86.36, neck: 38.1, chest: 96.6, nipple: 20.3, calfL: 35.9, calfR: 36.1, updatedAt: 1}];
+const MAP_BW = [{date: "2026-11-01", lb: 158, updatedAt: 1}, {date: "2026-11-20", lb: 160, updatedAt: 1}, {date: "2026-12-12", lb: 161, updatedAt: 1}];
+/** Long numbers and big changes everywhere, to stress the label widths. */
+const MAP_WIDE = [
+  {date: "2026-09-01", armFlexL: 30.1, armFlexR: 30.4, armRelL: 28.0, armRelR: 28.3, chest: 100.2, nipple: 20.1, shoulders: 112.8, waist: 122.3, neck: 36.1, thighL: 50.2, thighR: 50.9, calfL: 33.3, calfR: 33.9, updatedAt: 1},
+  {date: "2026-12-07", armFlexL: 47.9, armFlexR: 48.8, armRelL: 44.4, armRelR: 45.7, chest: 131.4, nipple: 27.7, shoulders: 131.4, waist: 109.9, neck: 44.4, thighL: 71.3, thighR: 72.8, calfL: 44.1, calfR: 44.9, updatedAt: 1}];
+const mapSeed = (over = {}) => ({settings: {onboarded: true}, profile: MAP_PROFILE, bodyweight: MAP_BW, measurements: MAP_MEAS, sessions: {}, food: [], ...over});
+
+// ---------------------------------------------------------------------------- an older release, served from its own origin
+/** Coach `version`'s files from git history in a new temp folder, or null (no git, or no such version in the history). */
+function releaseFromGit(version){
+  const {execFileSync} = require("node:child_process");
+  try {
+    const git = (...a) => execFileSync("git", a, {cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"]});
+    const prefix = git("rev-parse", "--show-prefix").trim(), top = git("rev-parse", "--show-toplevel").trim();
+    const hit = git("log", "--format=%H", "--", "sw.js").split("\n").filter(Boolean).find(h => git("show", `${h}:./sw.js`).includes(`const VERSION = "${version}";`));
+    if (!hit) return null;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `coach-${version}-`));
+    // from the top level: in a sub-folder, git archive would only take that sub-folder of the given tree
+    execFileSync("git", ["archive", "--format=tar", "-o", path.join(dir, "release.tar"), prefix ? `${hit}:${prefix}` : hit], {cwd: top, stdio: "ignore"});
+    fs.mkdirSync(path.join(dir, "site"));
+    execFileSync("tar", ["-xf", path.join(dir, "release.tar"), "-C", path.join(dir, "site")], {stdio: "ignore"});
+    return {dir, site: path.join(dir, "site"), commit: hit.slice(0, 7)};
+  } catch (_){ return null; }
+}
+/** A static server on a free port whose folder can be swapped (an "update" published to the same origin). It sends
+ *  Cache-Control: max-age=600 like GitHub Pages, so the update must not depend on files being uncached. */
+function swappableServer(root){
+  const types = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json",
+    ".webmanifest": "application/manifest+json", ".woff2": "font/woff2", ".png": "image/png", ".svg": "image/svg+xml", ".txt": "text/plain; charset=utf-8"};
+  const s = {root, server: null, origin: null};
+  s.server = http.createServer((req, res) => {
+    let rel; try { rel = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch (_){ res.writeHead(400); res.end(); return; }
+    const base = path.resolve(s.root); let file = path.resolve(base, "." + rel);
+    if (file !== base && !file.startsWith(base + path.sep)){ res.writeHead(403); res.end(); return; }
+    if (rel.endsWith("/")) file = path.join(file, "index.html");
+    fs.readFile(file, (err, buf) => {
+      if (err){ res.writeHead(404, {"Content-Type": "text/plain"}); res.end("not found"); return; }
+      res.writeHead(200, {"Content-Type": types[path.extname(file)] || "application/octet-stream", "Cache-Control": "max-age=600"}); res.end(buf);
+    });
+  });
+  return new Promise((resolve, reject) => { s.server.once("error", reject); s.server.listen(0, "127.0.0.1", () => { s.origin = `http://127.0.0.1:${s.server.address().port}`; resolve(s); }); });
+}
+const rawLS = page => page.evaluate(() => Object.fromEntries(Object.keys(localStorage).sort().map(k => [k, localStorage.getItem(k)])));
 
 // ---------------------------------------------------------------------------- the run
 (async () => {
@@ -524,6 +735,33 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
       assert.equal((await readLS(page)).measurements.length, 2);
     });
 
+    await check("Body: neck in Add measurements shows on the map, in the chart picker, the table and history", async () => {
+      assert.equal(norm(await page.textContent('label[for="m-neck"]')), "Neck");
+      assert.equal(await page.getAttribute("#m-neck", "inputmode"), "decimal");
+      await page.fill("#m-neck", "38.2"); await setDateInput(page, "#mDate", "2026-11-30");
+      await page.click("#mSave"); await toast(page, /Measurements saved/);
+      await until(async () => (await page.getAttribute("#bm-neck", "aria-label")) === "Neck, 38.2 cm", "one neck value: no change yet");
+      await page.fill("#m-neck", "38.6"); await setDateInput(page, "#mDate", TODAY);
+      await page.click("#mSave"); await toast(page, /Measurements saved/);
+      const ls = await readLS(page);
+      assert.deepEqual(ls.measurements.map(m => [m.date, m.armFlexL, m.armFlexR, m.waist, m.neck]), [["2026-11-30", 33, undefined, 75, 38.2], [TODAY, 33.5, 33.4, 75.2, 38.6]], "neck added to the dates' other values");
+      await until(async () => (await page.getAttribute("#bm-neck", "aria-label")) === "Neck, 38.6 cm, up 0.4 since start", "the neck site on the map");
+      const neck = (await mapSites(page)).find(s => s[0] === "neck");
+      assert.deepEqual(neck.slice(2, 6), ["Neck", "38.6", "+0.4", null]);
+      has(await mainText(page), "Neck 38.2 38.6 +0.4");                                         // Start / Latest / Change table
+      assert.deepEqual((await page.$$eval("#measKey option", o => o.map(x => [x.value, x.textContent]))).slice(-1), [["neck", "Neck"]]);
+      await page.selectOption("#measKey", "neck");
+      await until(async () => (await page.$eval("#main #measKey ~ div .chart svg", s => s.getAttribute("aria-label"))) === "Neck change over time", "neck chart");
+      assert.deepEqual(await pressedSites(page), ["neck"]);
+      assert.match(await mainText(page), /History: Neck on each date \(2 dates\)/);
+      await page.$$eval("#main details", ds => ds.forEach(d => { d.open = true; }));
+      const hist = await page.$$eval("#main details table", ts => { const t = ts.find(x => /Neck \(cm\)/.test(x.textContent)); return [...t.querySelectorAll("tbody tr")].map(r => [...r.cells].slice(0, 3).map(c => c.textContent.trim())); });
+      assert.deepEqual(hist, [["Mon, Dec 14", "38.6", "4"], ["Mon, Nov 30", "38.2", "3"]], "history: neck and the number of values (neck counted)");
+      assert.equal(await page.getAttribute("#m-neck", "placeholder"), "38.6", "the form shows the latest neck");
+      await page.selectOption("#measKey", "waist");                                              // the checks below expect the waist chart
+      await until(async () => (await page.inputValue("#measKey")) === "waist", "waist chart again");
+    });
+
     await check("Body: add two progress photos (downscaled JPEG in IndexedDB), grid and compare", async () => {
       const big = await pngBuffer(page, 1600, 1200, 210);
       await page.selectOption("#phPose", "Front"); await setDateInput(page, "#phDate", "2026-12-01");
@@ -661,7 +899,7 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
 
     await check("Settings: app version, storage used, calendar file", async () => {
       await openSettings(page);
-      has(await page.textContent(".sheet"), "Coach v1.0.0");
+      has(await page.textContent(".sheet"), "Coach v1.1.0");
       await until(async () => /\d+(\.\d+)? (B|KB|MB|GB)( of .*)?$/.test(norm(await page.textContent("#sUsage"))), "storage estimate");
       const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#sIcs")]);
       assert.equal(dl.suggestedFilename(), "coach-reminders.ics");
@@ -687,6 +925,32 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
       assert.equal((await readLS(page)).profile.age, 30, "the invalid edit was discarded");
       await openSettings(page); await page.fill("#sHeight", "175"); await page.click("#sSave"); await toast(page, /Settings saved/); await closeSheet(page);
       assert.equal((await readLS(page)).profile.heightCm, 175);
+    });
+
+    await check("Body: with height and sex from Settings, the map shows body fat, lean mass and FFMI and the footnote", async () => {
+      await tab(page, "body");
+      const ls = await readLS(page); const e = logicOf(ls).bodyEstimate();
+      assert.deepEqual([ls.profile.heightCm, ls.profile.sex], [175, "male"]);
+      assert.equal(e.ok, true, JSON.stringify(e));
+      // independent of the app's code: US Navy men's formula on the stored tape (neck 38.6, waist 75.2 today; 38.2 / 75 on Nov 30)
+      const navy = (w, n, h) => 86.010 * Math.log10(w / 2.54 - n / 2.54) - 70.041 * Math.log10(h / 2.54) + 36.76;
+      const bf = navy(75.2, 38.6, 175), bf0 = navy(75, 38.2, 175);
+      const lean = 151 * (1 - bf / 100), lean0 = 150.2 * (1 - bf0 / 100);               // today's weigh-in; Nov 30 has none before it, so the next one (Dec 1)
+      const ffmi = x => x * 0.45359237 / (1.75 * 1.75);
+      const r1 = x => Math.round(x * 10) / 10;
+      assert.deepEqual([e.bf, e.leanLb, e.ffmi], [r1(bf), r1(lean), r1(ffmi(lean))]);
+      assert.deepEqual([e.bwLb, e.bwDate], [151, TODAY]);
+      assert.deepEqual(e.change, {bf: r1(r1(bf) - r1(bf0)), leanLb: r1(r1(lean) - r1(lean0)), ffmi: r1(r1(ffmi(lean)) - r1(ffmi(lean0)))});
+      assert.deepEqual(await mapEst(page), [["Body fat, est.", `${r1(bf).toFixed(1)}%`, C.fmtChange(e.change.bf)], ["Lean mass, lb", r1(lean).toFixed(1), C.fmtChange(e.change.leanLb)],
+        ["FFMI", r1(ffmi(lean)).toFixed(1), C.fmtChange(e.change.ffmi)]]);
+      assert.equal(norm(await page.textContent("#bmNote")), "Body fat, lean mass and FFMI are tape estimates (US Navy method, from neck, waist and your 5′9″). Trust the trend more than one reading.");
+      // a female profile gets the men's-formula note instead of numbers
+      await openSettings(page); await page.selectOption("#sSex", "female"); await page.click("#sSave"); await toast(page, /Settings saved/); await closeSheet(page);
+      await until(async () => /^The tape estimate here uses the men’s formula\. For women it also needs hips, which Coach doesn’t track yet\.$/.test(norm(await page.textContent("#bmNote"))), "the women's note");
+      assert.deepEqual((await mapEst(page)).map(r => r.slice(1)), [["—", null], ["—", null], ["—", null]]);
+      await openSettings(page); await page.selectOption("#sSex", "male"); await page.click("#sSave"); await toast(page, /Settings saved/); await closeSheet(page);
+      await until(async () => /^Body fat, lean mass and FFMI are tape estimates/.test(norm(await page.textContent("#bmNote"))), "the estimate back");
+      assert.equal((await readLS(page)).profile.sex, "male");
     });
 
     await check("Back (Android gesture, browser button) closes an open sheet instead of leaving Coach", async () => {
@@ -764,7 +1028,9 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
       }
       assert.deepEqual(o.bodyweight.map(b => [b.date, b.lb]), [["2026-12-01", 150.2], [TODAY, 151]]);
       assert.deepEqual(o.measurements.map(m => m.date), ["2026-11-30", TODAY]);
-      for (const m of o.measurements) for (const k of Object.keys(m)) assert.ok(k === "date" || k === "updatedAt" || C.MEAS.some(x => x[0] === k), `measurement key ${k}`);
+      for (const m of o.measurements) for (const k of Object.keys(m)) assert.ok(k === "date" || k === "updatedAt" || C.ALL_MEAS.some(x => x[0] === k), `measurement key ${k}`);
+      assert.deepEqual(o.measurements.map(m => m.neck), [38.2, 38.6], "neck is exported");
+      assert.equal(o.version, "1.1.0");
       assert.deepEqual(o.food.map(f => [f.date, f.kcal, f.protein]), [[TODAY, 2500, 140]]);
       assert.deepEqual(o.photos, []);
       const p = C.parseBackup(ex.text); assert.equal(p.ok, true); assert.equal(Object.values(p.skipped).reduce((a, b) => a + b, 0), 0);
@@ -792,8 +1058,8 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
       await page.evaluate(() => navigator.serviceWorker.ready);
       await reload(page);
       await until(() => page.evaluate(() => !!navigator.serviceWorker.controller), "a controlling service worker", 10000);
-      const keys = await page.evaluate(async () => ({names: await caches.keys(), urls: (await (await caches.open("coach-v1.0.0")).keys()).map(r => r.url)}));
-      assert.deepEqual(keys.names, ["coach-v1.0.0"]);
+      const keys = await page.evaluate(async () => ({names: await caches.keys(), urls: (await (await caches.open("coach-v1.1.0")).keys()).map(r => r.url)}));
+      assert.deepEqual(keys.names, ["coach-v1.1.0"]);
       for (const f of SHELL) assert.ok(keys.urls.includes(BASE + f), `precached ${f || "./"}`);
     });
 
@@ -808,6 +1074,24 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
         for (const t of ["progress", "fuel", "today"]){ await tab(page, t); assert.ok((await mainText(page)).length > 50); }
         assert.match(await mainText(page), /Push A/);
         assert.equal(await page.evaluate(() => document.fonts.check("700 20px 'Barlow Condensed'") && document.fonts.check("400 16px Barlow")), true, "fonts offline");
+      } finally { await ctx.setOffline(false); }
+    });
+
+    await check("offline: a reload still renders the measurement map, and tapping a site still charts it", async () => {
+      await ctx.setOffline(true);
+      try {
+        await reload(page); await tab(page, "body");
+        await page.waitForSelector(".bm .bm-fig");
+        const L = logicOf(await readLS(page));
+        assert.deepEqual((await mapSites(page)).map(s => s[6]), L.bodyMap().sites.map(mapLabel));
+        assert.equal(await page.getAttribute("#bm-neck", "aria-label"), "Neck, 38.6 cm, up 0.4 since start");
+        const box = await page.$eval(".bm-fig", f => { const r = f.getBoundingClientRect(); return [r.width, r.height]; });
+        assert.ok(box[0] > 100 && box[1] > 300, `figure ${box}`);
+        assert.match(norm(await page.textContent("#bmNote")), /^Body fat, lean mass and FFMI are tape estimates/);
+        assert.equal(await page.evaluate(() => document.fonts.check("600 20px 'Barlow Condensed'") && document.fonts.check("500 12px Barlow")), true, "the map's fonts offline");
+        await page.click("#bm-neck");
+        await until(async () => (await page.inputValue("#measKey")) === "neck", "the neck chart offline");
+        await page.selectOption("#measKey", "waist");
       } finally { await ctx.setOffline(false); }
     });
 
@@ -838,6 +1122,18 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
       const ex = await exportBackup(page, true);
       const strip = o => { const x = {...o}; delete x.exportedAt; return x; };
       assert.deepEqual(strip(ex.json), strip(shared.exportAPhotos.json));
+    });
+
+    await check("neck survives export -> import -> export, and the second phone's map shows it", async () => {
+      const ls = await readLS(page);
+      assert.deepEqual(ls.measurements.map(m => [m.date, m.neck]), [["2026-11-30", 38.2], [TODAY, 38.6]], "imported");
+      const ex = await exportBackup(page, false);
+      assert.equal(ex.json.format, 1);
+      assert.deepEqual(ex.json.measurements.map(m => [m.date, m.neck]), [["2026-11-30", 38.2], [TODAY, 38.6]], "exported again");
+      await tab(page, "body");
+      assert.equal(await page.getAttribute("#bm-neck", "aria-label"), "Neck, 38.6 cm, up 0.4 since start");
+      assert.deepEqual((await mapSites(page)).map(s => s[6]), logicOf(ls).bodyMap().sites.map(mapLabel));
+      await tab(page, "today");
     });
 
     await check("Import with Replace: the synthetic backup becomes the only data (photos kept, as the sheet says)", async () => {
@@ -879,6 +1175,22 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
       assert.equal((await photosIn(page)).length, 1, "same photo id is not duplicated");
       await tab(page, "progress");
       assert.match(await mainText(page), /Dumbbell bench press/);
+    });
+
+    await check("Merge kept neck from the file next to the old backup's tape; Replace with a file that has neck restores it exactly", async () => {
+      let ls = await readLS(page);
+      assert.deepEqual(ls.measurements.map(m => [m.date, m.neck, m.chest]), [["2026-10-05", undefined, 95], ["2026-11-30", 38.2, undefined], [TODAY, 38.6, undefined]], "the old backup's date has no neck");
+      await tab(page, "body");
+      assert.equal(await page.getAttribute("#bm-neck", "aria-label"), "Neck, 38.6 cm, up 0.4 since start");
+      assert.equal(await page.getAttribute("#bm-chest", "aria-label"), "Chest, 95.0 cm", "chest only in the old backup");
+      await importBuffer(page, "a.json", shared.exportA.text); await page.waitForSelector("#imReplace");
+      await page.click("#imReplace"); await page.waitForSelector("text=Replace all data?"); await page.click("#cfOk");
+      await toast(page, /^Backup restored/);
+      ls = await readLS(page);
+      assert.deepEqual(ls.measurements, C.replaceData(C.parseBackup(shared.exportA.text).data).meas);
+      assert.deepEqual(ls.measurements.map(m => [m.date, m.neck]), [["2026-11-30", 38.2], [TODAY, 38.6]]);
+      await until(async () => (await page.getAttribute("#bm-chest", "aria-label")) === "Chest, not measured yet", "the map after Replace");
+      assert.equal(await page.getAttribute("#bm-neck", "aria-label"), "Neck, 38.6 cm, up 0.4 since start");
     });
 
     await check("storage full: a failed save or import shows a plain message and changes nothing", async () => {
@@ -1022,6 +1334,268 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
     await ctx.close();
   }
 
+  // ======================================================================== M: the measurement map (body diagram), synthetic data
+  {
+    const {ctx, page} = await phone({label: "M map"});
+    await open(page);
+    await seed(page, mapSeed());
+    await tab(page, "body");
+
+    await check("map: in the measurements panel after the size signal and before the chart, with its header", async () => {
+      await page.waitForSelector(".bm");
+      const order = await page.evaluate(() => {
+        const bm = document.querySelector(".bm"), panel = bm.closest(".panel");
+        const sig = [...panel.querySelectorAll("p")].find(p => /^Size signal:/.test(p.textContent.trim()));
+        const lbl = panel.querySelector('label[for="measKey"]'), chart = panel.querySelector("#measKey ~ div .chart");
+        const before = (a, b) => !!(a && b) && !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+        return {inPanel: !!sig && !!lbl && !!chart, sigBefore: before(sig, bm), beforePicker: before(bm, lbl), beforeChart: before(bm, chart), label: bm.getAttribute("aria-label"), count: document.querySelectorAll(".bm").length};
+      });
+      assert.deepEqual(order, {inPanel: true, sigBefore: true, beforePicker: true, beforeChart: true, label: "Measurement map", count: 1});
+      const head = await page.$$eval(".bm-head > *", els => els.map(e => { const r = e.getBoundingClientRect(); return [e.textContent.trim(), Math.round(r.left), Math.round(r.right)]; }));
+      assert.deepEqual(head.map(h => h[0]), ["Latest, cm", "+ change since start"]);
+      const map = await page.$eval(".bmap", e => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right)]; });
+      assert.ok(head[0][1] <= map[0] + 1 && head[1][2] >= map[1] - 1, `header spans the map: ${JSON.stringify(head)} vs ${map}`);
+    });
+
+    await check("map: latest values, changes since start, L/R lines, nipples and estimates from seeded data", async () => {
+      const want = [
+        // id, element, name, big number, change, small line, accessible name, pressed (Arm flexed is the default chart)
+        ["neck", "button button", "Neck", "38.1", "±0.0", null, "Neck, 38.1 cm, no change since start", "false"],
+        ["shoulders", "button button", "Shoulders", "112.0", null, null, "Shoulders, 112.0 cm", "false"],
+        ["chest", "button button", "Chest", "96.6", "+1.6", "Nipples 20.3 +0.2", "Chest, 96.6 cm, up 1.6 since start", "false"],
+        ["armFlex", "button button", "Arm flexed", "33.9", "+0.8", "L 33.9 · R —", "Arm flexed, 33.9 cm, up 0.8 since start", "true"],
+        ["armRel", "button button", "Arm relaxed", "30.8", "+0.6", "L 30.6 · R 30.9", "Arm relaxed, 30.8 cm, up 0.6 since start", "false"],
+        ["waist", "button button", "Waist", "86.4", "−2.5", null, "Waist, 86.4 cm, down 2.5 since start", "false"],
+        ["thigh", "button button", "Thigh", "55.9", "+0.5", "L 55.9 · R —", "Thigh, 55.9 cm, up 0.5 since start", "false"],
+        ["calf", "button button", "Calf", "36.0", "−0.1", "L 35.9 · R 36.1", "Calf, 36.0 cm, down 0.1 since start", "false"]];
+      assert.deepEqual(await mapSites(page), want);
+      // the same as the logic says for what the page stored
+      const L = logicOf(await readLS(page)), bm = L.bodyMap();
+      assert.deepEqual(want.map(w => w[6]), bm.sites.map(mapLabel));
+      // body fat 17.5 % (86.36 / 38.1 / 177.8), lean mass from Nov 20's 160 lb (the closest weigh-in on or before Dec 7), FFMI;
+      // changes against Nov 2 (19.4 %, 158 lb)
+      assert.deepEqual(await mapEst(page), [["Body fat, est.", "17.5%", "−1.9"], ["Lean mass, lb", "132.0", "+4.7"], ["FFMI", "18.9", "+0.6"]]);
+      assert.equal(norm(await page.textContent("#bmNote")), "Body fat, lean mass and FFMI are tape estimates (US Navy method, from neck, waist and your 5′10″). Trust the trend more than one reading.");
+      // growth sites' changes in the accent colour, neutral ones (neck, waist, nipples, body fat) muted
+      const colours = await page.evaluate(() => {
+        const probe = v => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.querySelector(".bm").appendChild(s); const c = getComputedStyle(s).color; s.remove(); return c; };
+        const accent = probe("--accent"), steel = probe("--steel");
+        const of = sel => { const c = getComputedStyle(document.querySelector(sel)).color; return c === accent ? "accent" : c === steel ? "muted" : c; };
+        return {neck: of("#bm-neck .bm-val .bm-chg"), chest: of("#bm-chest .bm-val .bm-chg"), nipples: of("#bm-chest .bm-sub .bm-chg"), armFlex: of("#bm-armFlex .bm-chg"), armRel: of("#bm-armRel .bm-chg"),
+          waist: of("#bm-waist .bm-chg"), thigh: of("#bm-thigh .bm-chg"), calf: of("#bm-calf .bm-chg"), bf: of(".bm-est div:nth-child(1) .bm-chg"), lean: of(".bm-est div:nth-child(2) .bm-chg"), ffmi: of(".bm-est div:nth-child(3) .bm-chg"), legend: of(".bm-legend")};
+      });
+      assert.deepEqual(colours, {neck: "muted", chest: "accent", nipples: "muted", armFlex: "accent", armRel: "accent", waist: "muted", thigh: "accent", calf: "accent", bf: "muted", lean: "accent", ffmi: "accent", legend: "accent"});
+      // the app's fonts: Barlow for words, Barlow Condensed for the big numbers (both loaded, not a fallback)
+      const fonts = await page.evaluate(() => { const f = sel => { const c = getComputedStyle(document.querySelector(sel)); return [c.fontFamily.split(",")[0].replace(/"/g, "").trim(), c.fontWeight]; };
+        return {name: f("#bm-neck .bm-name"), value: f("#bm-neck .bm-val b"), change: f("#bm-neck .bm-chg"), est: f(".bm-est dd b"), note: f("#bmNote"),
+          loaded: document.fonts.check("600 20px 'Barlow Condensed'") && document.fonts.check("500 12px Barlow") && document.fonts.check("600 12px Barlow")}; });
+      assert.deepEqual(fonts, {name: ["Barlow", "500"], value: ["Barlow Condensed", "600"], change: ["Barlow", "600"], est: ["Barlow Condensed", "600"], note: ["Barlow", "400"], loaded: true});
+    });
+
+    await check("map: figure is an image with a summary; bands per site (neutral ones dashed), nipple markers, decorative leader lines", async () => {
+      const fig = await page.evaluate(() => {
+        const svg = document.querySelector(".bm .bm-fig"), cs = el => getComputedStyle(el);
+        const bands = [...svg.querySelectorAll(".bm-band")];
+        const probe = document.createElement("span"); probe.style.color = "var(--accent)"; document.body.appendChild(probe); const accent = getComputedStyle(probe).color; probe.remove();
+        return {tag: svg.tagName.toLowerCase(), role: svg.getAttribute("role"), label: svg.getAttribute("aria-label"), body: svg.querySelectorAll("path.bm-body, ellipse.bm-body").length,
+          bands: bands.length, dashed: bands.filter(b => cs(b).strokeDasharray !== "none").length, accent: bands.filter(b => cs(b).stroke === accent).length,
+          nipples: svg.querySelectorAll(".bm-nip").length, leads: svg.querySelectorAll(".bm-lead").length, dots: svg.querySelectorAll(".bm-dot").length,
+          hiddenLeads: [...svg.querySelectorAll(".bm-lead, .bm-dot")].every(l => l.closest('[aria-hidden="true"]')),
+          transform: svg.querySelector(".bm-body").parentElement.getAttribute("transform")};
+      });
+      assert.deepEqual(fig, {tag: "svg", role: "img", label: "Front view of the body with 8 tape sites, 8 measured. Arm flexed is selected.", body: 2,
+        bands: 10, dashed: 2, accent: 8, nipples: 2, leads: 8, dots: 8, hiddenLeads: true, transform: "translate(91 16) scale(0.88)"});
+      // the accessibility tree: one image and one button per site with the spec's names, no stray graphics
+      assert.equal(await page.getByRole("img", {name: /^Front view of the body/}).count(), 1);
+      for (const name of ["Neck, 38.1 cm, no change since start", "Arm flexed, 33.9 cm, up 0.8 since start", "Waist, 86.4 cm, down 2.5 since start", "Shoulders, 112.0 cm"])
+        assert.equal(await page.getByRole("button", {name, exact: true}).count(), 1, name);
+      const tree = await page.locator(".bm").ariaSnapshot();
+      assert.equal((tree.match(/- button "/g) || []).length, 8, tree);
+      assert.doesNotMatch(tree, /line|circle|path/i);
+      // pairs and chest describe the small line for screen readers
+      const desc = await page.$$eval(".bm-site[aria-describedby]", bs => bs.map(b => [b.id, document.getElementById(b.getAttribute("aria-describedby")).textContent]));
+      assert.deepEqual(desc, [["bm-chest", "Nipple to nipple 20.3 cm, up 0.2 since start."], ["bm-armFlex", "Left 33.9 cm, right not measured."], ["bm-armRel", "Left 30.6 cm, right 30.9 cm."],
+        ["bm-thigh", "Left 55.9 cm, right not measured."], ["bm-calf", "Left 35.9 cm, right 36.1 cm."]]);
+      // no hard-coded colours that would break dark mode: not in the map's markup, not in its CSS rules
+      const literal = /#[0-9a-f]{3,8}\b|\b(rgba?|hsla?)\(/i;
+      const hard = await page.evaluate(src => {
+        const re = new RegExp(src, "i"), out = [];
+        for (const el of document.querySelectorAll(".bm, .bm *")) for (const a of ["fill", "stroke", "color", "style", "stop-color"]){ const v = el.getAttribute(a); if (v && re.test(v)) out.push(`${el.tagName} ${a}="${v}"`); }
+        const walk = rules => { for (const r of rules){ if (r.cssRules) walk(r.cssRules); if (r.selectorText && /\.bm|#bm/.test(r.selectorText) && re.test(r.style.cssText)) out.push(`${r.selectorText} { ${r.style.cssText} }`); } };
+        for (const s of document.styleSheets){ try { walk(s.cssRules); } catch (_){} }
+        return out;
+      }, literal.source);
+      assert.deepEqual(hard, []);
+    });
+
+    await check("map: tapping a site selects it in the chart picker and re-charts (pairs chart the left side); keyboard works too", async () => {
+      const chartLabel = () => page.$eval("#main #measKey ~ div .chart svg", s => s.getAttribute("aria-label"));
+      for (const [id, key, label] of [["thigh", "thighL", "Thigh L"], ["neck", "neck", "Neck"], ["chest", "chest", "Chest"], ["armRel", "armRelL", "Arm relaxed L"], ["shoulders", "shoulders", "Shoulders"], ["calf", "calfL", "Calf L"], ["waist", "waist", "Waist"], ["armFlex", "armFlexL", "Arm flexed L"]]){
+        await page.click(`#bm-${id}`);
+        await until(async () => (await page.inputValue("#measKey")) === key, `${id} charts ${key}`);
+        await until(async () => (await chartLabel()) === `${label} change over time`, `${label} chart`);
+        assert.deepEqual(await pressedSites(page), [id]);
+        assert.equal(await page.getAttribute(`#bm-${id}`, "data-meas"), key);
+        assert.match(await mainText(page), new RegExp(`History: ${label} on each date \\(4 dates\\)`));
+        assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), `bm-${id}`, "focus stays on the tapped site");
+        assert.match(await page.getAttribute(".bm-fig", "aria-label"), new RegExp(`${label.replace(/ L$/, "")} is selected\\.$`));
+      }
+      // the selected site looks different (tinted, accent bar), and its band, line and dot are drawn heavier
+      const look = await page.evaluate(() => { const s = id => { const c = getComputedStyle(document.getElementById("bm-" + id)); return [c.backgroundColor, c.boxShadow]; };
+        return {on: s("armFlex"), off: s("waist"), bands: document.querySelectorAll(".bm-band.on").length, leads: document.querySelectorAll(".bm-lead.on").length}; });
+      assert.notEqual(look.on[0], look.off[0], "selected background");
+      assert.ok(look.on[1] !== "none" && look.off[1] === "none", `selected bar: ${look.on[1]}`);
+      assert.deepEqual([look.bands, look.leads], [1, 1]);
+      // picking in the chart picker selects the site: the other side of a pair, and nipples under Chest
+      for (const [key, id] of [["calfR", "calf"], ["nipple", "chest"], ["armFlexR", "armFlex"], ["neck", "neck"]]){
+        await page.selectOption("#measKey", key);
+        await until(async () => JSON.stringify(await pressedSites(page)) === JSON.stringify([id]), `${key} selects ${id}`);
+      }
+      // keyboard: Tab to a site, Enter and Space select it, and the focus ring shows
+      await page.focus("#bm-shoulders"); await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Tab");
+      assert.equal(await page.evaluate(() => document.activeElement.id), "bm-shoulders");
+      const ring = await page.$eval("#bm-shoulders", b => { const c = getComputedStyle(b); return [b.matches(":focus-visible"), c.outlineStyle, parseFloat(c.outlineWidth)]; });
+      assert.ok(ring[0] && ring[1] !== "none" && ring[2] >= 2, `focus ring ${ring}`);
+      await page.keyboard.press("Enter");
+      await until(async () => (await page.inputValue("#measKey")) === "shoulders", "Enter selects");
+      assert.equal(await page.evaluate(() => document.activeElement.id), "bm-shoulders");
+      await page.focus("#bm-waist"); await page.keyboard.press("Space");
+      await until(async () => (await page.inputValue("#measKey")) === "waist", "Space selects");
+      // the choice is remembered over a reload, like the picker's
+      await reload(page); await tab(page, "body");
+      assert.deepEqual([await page.inputValue("#measKey"), await pressedSites(page)], ["waist", ["waist"]]);
+      await page.click("#bm-armFlex"); await until(async () => (await page.inputValue("#measKey")) === "armFlexL", "back to arm flexed");
+    });
+
+    await check("map: text contrast at least 4.5:1 and tape bands at least 3:1, in light and dark, selected site included", async () => {
+      const low = [];
+      for (const th of ["light", "dark"]){
+        await setTheme(page, th);
+        for (const sel of ["armFlex", "neck"]){                        // a growth site and a neutral site selected
+          await page.click(`#bm-${sel}`); await until(async () => JSON.stringify(await pressedSites(page)) === JSON.stringify([sel]), `${sel} selected`);
+          for (const r of await mapContrast(page)) if (r.r < r.need) low.push(`${th}, ${sel} selected: ${r.cls} "${r.text}" ${r.r.toFixed(2)} < ${r.need}`);
+        }
+      }
+      // the system dark theme too (no manual choice)
+      await setTheme(page, null); await page.emulateMedia({colorScheme: "dark"});
+      for (const r of await mapContrast(page)) if (r.r < r.need) low.push(`system dark: ${r.cls} "${r.text}" ${r.r.toFixed(2)} < ${r.need}`);
+      const dark = await page.evaluate(() => getComputedStyle(document.querySelector(".bm-body")).fill);
+      await page.emulateMedia({colorScheme: "light"});
+      const light = await page.evaluate(() => getComputedStyle(document.querySelector(".bm-body")).fill);
+      assert.notEqual(dark, light, "the figure follows the theme (no hard-coded colour)");
+      await page.click("#bm-armFlex"); await until(async () => (await page.inputValue("#measKey")) === "armFlexL", "arm flexed");
+      assert.deepEqual(low, []);
+    });
+
+    await check("map: estimate messages instead of numbers (sex not set, female, no height, no neck, neck not under waist)", async () => {
+      const cases = [
+        ["sex not set", {profile: {...MAP_PROFILE, sex: null}}, "Set your sex in Settings for a body-fat estimate."],
+        ["female", {profile: {...MAP_PROFILE, sex: "female"}}, "The tape estimate here uses the men's formula. For women it also needs hips, which Coach doesn't track yet."],
+        ["no height", {profile: {...MAP_PROFILE, heightCm: null}}, "Add your height in Settings for a body-fat estimate."],
+        ["no neck", {measurements: MAP_MEAS.map(m => { const x = {...m}; delete x.neck; return x; })}, "Add neck and waist for a body-fat estimate."],
+        ["neck and waist on different dates", {measurements: [{date: "2026-12-01", neck: 38.1, updatedAt: 1}, {date: "2026-12-07", waist: 86.4, updatedAt: 1}]}, "Add neck and waist for a body-fat estimate."],
+        ["waist not bigger than neck", {measurements: [...MAP_MEAS, {date: "2026-12-10", neck: 40, waist: 39.5, updatedAt: 1}]}, "Check neck and waist."],
+        ["below 2 %", {measurements: [{date: "2026-12-10", neck: 40, waist: 70, updatedAt: 1}]}, "Check neck and waist."]];
+      for (const [what, over, msg] of cases){
+        await seed(page, mapSeed(over)); await tab(page, "body"); await page.waitForSelector(".bm");
+        assert.equal(norm(await page.textContent("#bmNote")).replace(/[’‘]/g, "'"), msg, what);
+        assert.deepEqual((await mapEst(page)).map(r => r.slice(1)), [["—", null], ["—", null], ["—", null]], what);
+        hasNot(await page.textContent(".bm"), "tape estimates (US Navy");
+      }
+      await seed(page, mapSeed()); await tab(page, "body");
+      assert.deepEqual((await mapEst(page)).map(r => r[1]), ["17.5%", "132.0", "18.9"]);
+    });
+
+    await check("map: with no measurements the figure still shows, every site reads '—', and one line says what to do", async () => {
+      await seed(page, mapSeed({measurements: []}));
+      await tab(page, "body");
+      await page.waitForSelector(".bm");
+      const sites = await mapSites(page);
+      assert.deepEqual(sites.map(s => [s[0], s[3], s[4], s[5], s[6]]), C.MAP_SITES.map(s => [s.id, "—", null, null, `${s.label}, not measured yet`]));
+      assert.equal(norm(await page.textContent("#bmNote")), "Add your first measurements below to fill in the map.");
+      assert.deepEqual((await mapEst(page)).map(r => r.slice(1)), [["—", null], ["—", null], ["—", null]]);
+      assert.equal(await page.$$eval(".bm .bm-chg", c => c.length), 0);
+      const box = await page.$eval(".bm-fig", f => { const r = f.getBoundingClientRect(); return [r.width, r.height]; });
+      assert.ok(box[0] > 100 && box[1] > 300 && await page.isVisible(".bm-fig"), `figure ${box}`);
+      assert.match(await page.getAttribute(".bm-fig", "aria-label"), /none measured yet/);
+      assert.equal(await page.$("#measKey"), null, "no chart picker yet");
+      hasNot(await mainText(page), "Size signal");
+      assert.equal(await page.$$eval(".panel .bm", b => b.length), 1, "the map has its own panel");
+      // the only text in the map besides the labels is that line (no estimate message as well)
+      assert.equal(await page.$$eval(".bm p", ps => ps.length), 1);
+      // no chart to pick for yet: no site is a pressed toggle or drawn as selected, and tapping one goes to its field in the form
+      assert.deepEqual(await page.$$eval(".bm .bm-site", bs => bs.filter(b => b.hasAttribute("aria-pressed")).map(b => b.id)), []);
+      assert.equal(await page.$$eval(".bm .on", els => els.length), 0, "no band, line or dot drawn as selected");
+      assert.doesNotMatch(await page.getAttribute(".bm-fig", "aria-label"), /selected/);
+      assert.doesNotMatch(await page.locator(".bm").ariaSnapshot(), /pressed/);
+      for (const [id, field] of [["thigh", "m-thighL"], ["chest", "m-chest"], ["neck", "m-neck"]]){
+        await page.click(`#bm-${id}`);
+        await until(async () => (await page.evaluate(() => document.activeElement && document.activeElement.id)) === field, `${id} goes to ${field}`);
+        assert.equal(await page.$eval(`#${field}`, el => { const r = el.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; }), true, `${field} is in view`);
+        assert.deepEqual(await pressedSites(page), [], "still nothing pressed");
+      }
+      // the first measurements fill it in
+      await page.fill("#m-neck", "38.1"); await page.fill("#m-waist", "86.4"); await page.fill("#m-chest", "99"); await page.click("#mSave"); await toast(page, /Measurements saved/);
+      await until(async () => (await page.getAttribute("#bm-neck", "aria-label")) === "Neck, 38.1 cm", "neck on the map");
+      assert.equal(await page.inputValue("#measKey"), "neck", "the site picked before is charted");
+      assert.equal(await page.getAttribute("#bm-chest", "aria-label"), "Chest, 99.0 cm");
+      // 86.4 / 38.1 / 177.8 cm: 17.55 %; Dec 12's 161 lb is the closest weigh-in on or before today: 132.75 lb lean, FFMI 19.05
+      assert.deepEqual((await mapEst(page)).map(r => r[1]), ["17.5%", "132.8", "19.0"]);
+      assert.match(norm(await page.textContent("#bmNote")), /^Body fat, lean mass and FFMI are tape estimates/);
+    });
+
+    await check("map layout: no overlaps, inside the panel, 44 px targets, 11 px text, leader lines on their bands, no horizontal scroll at 320, 360, 375, 390, 414, 430 and 568x320, light and dark", async () => {
+      const problems = []; let stackedAt = [];
+      for (const [name, over] of [["data", {}], ["wide", {measurements: MAP_WIDE, bodyweight: [{date: "2026-09-01", lb: 199.8, updatedAt: 1}, {date: "2026-12-07", lb: 245.6, updatedAt: 1}]}], ["empty", {measurements: []}]]){
+        await page.setViewportSize({width: 390, height: 844});
+        await seed(page, mapSeed(over)); await tab(page, "body"); await page.waitForSelector(".bm");
+        for (const th of ["light", "dark"]){
+          await setTheme(page, th);
+          for (const [w, h] of MAP_SIZES){
+            await page.setViewportSize({width: w, height: h}); await settle(page);
+            const where = `${name} ${th} ${w}x${h}`;
+            const r = await mapLayout(page);
+            if (r.stacked) stackedAt.push(w);
+            problems.push(...r.issues.map(x => `${where}: ${x}`));
+            problems.push(...(await overflow(page)).map(x => `${where}: horizontal overflow ${x}`));
+            if (!r.stacked && th === "light" && name !== "empty") problems.push(...(await mapLeads(page)).map(x => `${where}: ${x}`));
+            if (th === "light" && name !== "empty") problems.push(...(await mapShift(page)).map(x => `${where}: ${x}`));
+          }
+        }
+      }
+      await setTheme(page, null); await page.setViewportSize({width: 390, height: 844});
+      assert.deepEqual(problems, []);
+      assert.deepEqual([...new Set(stackedAt)], [320], "only 320 px is too narrow for the side columns");
+    });
+
+    await check("map with a reader's text spacing (WCAG 1.4.12): labels move down instead of overlapping, nothing spills or leaves the panel, leader lines still reach their labels", async () => {
+      const problems = []; const grew = [];
+      for (const [name, over] of [["data", {}], ["wide", {measurements: MAP_WIDE}]]){
+        await page.setViewportSize({width: 390, height: 844});
+        await seed(page, mapSeed(over)); await tab(page, "body"); await page.waitForSelector(".bm");
+        // without the override the map keeps the design's size and the figure its canvas
+        assert.deepEqual(await page.evaluate(() => [document.querySelector(".bmap").getBoundingClientRect().height, document.querySelector(".bm-fig").getAttribute("viewBox")]), [372, "102 0 156 372"], name);
+        await page.addStyleTag({content: TEXT_SPACING});
+        for (const [w, h] of MAP_SIZES){
+          await page.setViewportSize({width: w, height: h}); await settle(page);
+          const where = `${name} spaced ${w}x${h}`;
+          const r = await mapLayout(page, {spaced: true});
+          problems.push(...r.issues.map(x => `${where}: ${x}`));
+          problems.push(...(await overflow(page)).map(x => `${where}: horizontal overflow ${x}`));
+          if (!r.stacked){
+            problems.push(...(await mapLeads(page)).map(x => `${where}: ${x}`));
+            if (await page.$eval(".bmap", m => m.getBoundingClientRect().height) > 372) grew.push(w);
+          }
+        }
+      }
+      await page.setViewportSize({width: 390, height: 844}); await seed(page, mapSeed()); await tab(page, "body");
+      assert.deepEqual(problems, []);
+      assert.ok(grew.length, "the map grows to fit the bigger text");
+    });
+
+    await ctx.close();
+  }
+
   // ======================================================================== U: update from an older installed version
   await check("update: with an older version installed, the new worker shows 'Update ready. Tap to reload.' and the tap switches to it", async () => {
     // Playwright can route the first registration of sw.js but not later update checks, so install a modified
@@ -1049,12 +1623,75 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
       await until(async () => /Update ready/.test(await page.textContent("#live")), "the update announced to screen readers");
       await Promise.all([page.waitForEvent("load", {timeout: 15000}), page.click("#updateToast")]);
       await page.waitForSelector("#main .panel");
-      assert.deepEqual((await page.evaluate(() => caches.keys())).sort(), ["coach-v0.9.0", "coach-v1.0.0"], "our old cache removed, the other copy's kept");
+      assert.deepEqual((await page.evaluate(() => caches.keys())).sort(), ["coach-v0.9.0", "coach-v1.1.0"], "our old cache removed, the other copy's kept");
       assert.deepEqual(await page.evaluate(async () => (await (await caches.open("coach-v0.9.0")).keys()).map(r => new URL(r.url).pathname).sort()),
         ["/coach-test/js/app.js", "/other/coach/index.html"]);
       assert.equal(await page.$("#updateToast"), null);
       assert.deepEqual((await readLS(page)).bodyweight.map(b => b.lb), [150], "data kept through the update");
     } finally { await ctx.close(); }
+  });
+
+  // The real thing: Coach 1.0.0 from git history installed on its own origin, then 1.1.0 published to the same origin.
+  const v100 = releaseFromGit("1.0.0");
+  if (!v100) console.log("SKIP  update from the real 1.0.0: needs git and the 1.0.0 commit in the history");
+  else await check(`update: an installed 1.0.0 (git ${v100.commit}) shows 'Update ready', moves to 1.1.0 and keeps every piece of data`, async () => {
+    const srv = await swappableServer(v100.site);
+    const {ctx, page} = await phone({label: "U 1.0.0", origin: srv.origin});
+    try {
+      const base = srv.origin + "/";
+      await open(page, base);
+      await page.evaluate(() => navigator.serviceWorker.ready);
+      await reload(page);
+      await until(() => page.evaluate(() => !!navigator.serviceWorker.controller), "1.0.0's service worker in control", 10000);
+      assert.deepEqual(await page.evaluate(() => caches.keys()), ["coach-v1.0.0"]);
+      assert.equal(await page.evaluate(() => window.CoachLogic.VERSION), "1.0.0");
+      // data made with 1.0.0 itself: profile, a weigh-in, two measurement dates, a workout, a photo
+      await page.click("#obFresh"); await toast(page, /All set/);
+      await page.fill("#qbw", "160"); await page.click("#qbwForm button[type=submit]"); await toast(page, /Bodyweight saved/);
+      await openSettings(page);
+      has(await page.textContent(".sheet"), "Coach v1.0.0");
+      await page.fill("#sHeight", "177.8"); await page.selectOption("#sSex", "male"); await page.click("#sSave"); await toast(page, /Settings saved/); await closeSheet(page);
+      await tab(page, "body");
+      assert.equal(await page.$(".bm"), null, "1.0.0 has no map");
+      assert.equal(await page.$("#m-neck"), null, "1.0.0 has no neck");
+      await page.fill("#m-armFlexL", "33"); await page.fill("#m-waist", "86.4"); await setDateInput(page, "#mDate", "2026-11-30"); await page.click("#mSave"); await toast(page, /Measurements saved/);
+      await page.fill("#m-armFlexL", "33.6"); await page.fill("#m-armFlexR", "33.4"); await page.fill("#m-waist", "86.8"); await setDateInput(page, "#mDate", TODAY); await page.click("#mSave"); await toast(page, /Measurements saved/);
+      await page.setInputFiles("#phFile", {name: "front.png", mimeType: "image/png", buffer: await pngBuffer(page, 300, 400, 200)}); await toast(page, /Photo saved/);
+      await tab(page, "train"); await logSet(page, "Dumbbell bench press", 30, 8); await page.click("#restSkip");
+      const before = await rawLS(page), photos = await photosIn(page);
+      assert.ok(Object.keys(before).filter(k => k.startsWith("coach.v1.")).length >= 5, Object.keys(before).join(", "));
+      assert.equal(photos.length, 1);
+      // publish 1.1.0 to the same origin; the open 1.0.0 page finds the new worker
+      srv.root = ROOT;
+      await page.evaluate(async () => { const reg = await navigator.serviceWorker.getRegistration(); await reg.update(); });
+      await page.waitForSelector("#updateToast", {timeout: 15000});
+      assert.equal(norm(await page.textContent("#updateToast")), "Update ready. Tap to reload.");
+      await Promise.all([page.waitForEvent("load", {timeout: 15000}), page.click("#updateToast")]);
+      await page.waitForSelector("#main .panel");
+      assert.equal(await page.evaluate(() => window.CoachLogic.VERSION), "1.1.0");
+      assert.deepEqual(await page.evaluate(() => caches.keys()), ["coach-v1.1.0"], "1.0.0's cache removed");
+      assert.equal(await page.evaluate(async () => (await (await caches.open("coach-v1.1.0")).match("js/logic.js")).text()).then(t => /const VERSION = "1\.1\.0"/.test(t)), true, "the new cache holds the new files, not HTTP-cached old ones");
+      assert.deepEqual(await rawLS(page), before, "every stored byte kept");
+      assert.deepEqual(await photosIn(page), photos, "photos kept");
+      await openSettings(page); has(await page.textContent(".sheet"), "Coach v1.1.0"); await closeSheet(page);
+      await tab(page, "body");
+      assert.deepEqual((await mapSites(page)).map(s => s[6]), ["Neck, not measured yet", "Shoulders, not measured yet", "Chest, not measured yet", "Arm flexed, 33.5 cm, up 0.5 since start",
+        "Arm relaxed, not measured yet", "Waist, 86.8 cm, up 0.4 since start", "Thigh, not measured yet", "Calf, not measured yet"]);
+      assert.equal(norm(await page.textContent("#bmNote")), "Add neck and waist for a body-fat estimate.");
+      assert.ok(await page.$("#m-neck"), "neck in the form now");
+      // offline after the update
+      await ctx.setOffline(true);
+      try {
+        await reload(page); await tab(page, "body");
+        assert.equal(await page.evaluate(() => window.CoachLogic.VERSION), "1.1.0");
+        assert.equal(await page.getAttribute("#bm-armFlex", "aria-label"), "Arm flexed, 33.5 cm, up 0.5 since start");
+        await until(() => page.$$eval("#main .photo-grid img", imgs => imgs.length === 1 && imgs[0].complete && imgs[0].naturalWidth > 0), "photo offline");
+      } finally { await ctx.setOffline(false); }
+    } finally {
+      await ctx.close();
+      await new Promise(r => srv.server.close(r));
+      fs.rmSync(v100.dir, {recursive: true, force: true});
+    }
   });
 
   // ======================================================================== D: served from a sub-path
@@ -1295,6 +1932,14 @@ const oneSet = (date, workout, ex, w, r) => ({date, workout, entries: [{ex, sets
         assert.deepEqual(got, rawCounts, "same counts as the file");
         if (process.env.COACH_BACKUP_EXPECT) assert.deepEqual(got, process.env.COACH_BACKUP_EXPECT.split(",").map(Number), "COACH_BACKUP_EXPECT");
         for (const t of Object.keys(TITLES)) await tab(page, t);
+        // the map renders and agrees with the logic (compared here, never printed)
+        await tab(page, "body"); await page.waitForSelector(".bm .bm-fig");
+        const bm = logicOf(ls).bodyMap();
+        const labels = (await mapSites(page)).map(s => s[6]);
+        assert.equal(labels.length, 8, "8 sites on the map");
+        assert.ok(labels.every((l, i) => l === mapLabel(bm.sites[i])), "the map's labels match the logic (values not printed)");
+        assert.deepEqual(await mapLayout(page).then(r => r.issues.length), 0, "map layout problems (count only)");
+        console.log(`      map: ${bm.measured} of 8 sites measured`);
         const back = await exportBackup(page, false);
         assert.equal(C.parseBackup(back.text).ok, true);
       } finally { await ctx.close(); }

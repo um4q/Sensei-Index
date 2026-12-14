@@ -1,8 +1,8 @@
-/* Coach v1.0.0 - user interface. Depends on js/logic.js (CoachLogic) and js/store.js (CoachStore). */
+/* Coach v1.1.0 - user interface. Depends on js/logic.js (CoachLogic) and js/store.js (CoachStore). */
 (function () {
   "use strict";
   const C = window.CoachLogic, Store = window.CoachStore;
-  const {PROGRAM, GROUP, WORKOUTS, EX_INFO, ALL_EX, MEAS, ACT, MODES, MODE_DESC, VERSION,
+  const {PROGRAM, GROUP, WORKOUTS, EX_INFO, ALL_EX, ALL_MEAS, ACT, MODES, MODE_DESC, VERSION, fmt1, fmtChange, fmtFtIn,
     esc, pad, ymd, parseYmd, addDays, daysBetween, fmtDate, fmtDay, round1, fmtW, slug, isDate, fmtRest, railColor, sessionId, setsText, lineChart} = C;
   const D = Store.data;
   const todayStr = () => ymd(new Date());
@@ -69,7 +69,7 @@
       if (keep && isDate(u.trainDate) && u.trainDate <= todayStr()) S.trainDate = u.trainDate;
       if (keep && typeof u.trainWorkout === "string") S.trainWorkout = u.trainWorkout || null;
       if (typeof u.progressEx === "string") S.progressEx = u.progressEx;
-      if (MEAS.some(m => m[0] === u.measKey)) S.measKey = u.measKey;
+      if (ALL_MEAS.some(m => m[0] === u.measKey)) S.measKey = u.measKey;
     } catch (_){}
   }
 
@@ -97,6 +97,7 @@
     if (!Store.available) pre += `<p class="status warn">This browser is blocking storage, so nothing you enter will be saved. Turn off private browsing or allow website data.</p>`;
     if (Store.loadIssues.length) pre += `<p class="status warn">Some saved data couldn’t be read, so that part starts empty. A copy was kept on this phone and goes into backups you export in Settings.</p>`;
     main.innerHTML = pre + VIEWS[S.tab]();
+    watchMap();
     if (!S.skipAll) for (const [id, v] of Object.entries(vals)){ const el = document.getElementById(id); if (el && main.contains(el) && el.dataset.fresh !== "1" && !S.skip.has(id) && el.type !== "file") el.value = v; }
     S.skip.clear(); S.skipAll = false;
     if (focus){ const el = document.getElementById(focus); if (el){ el.focus({preventScroll: true}); try { if (sel && sel[0] != null) el.setSelectionRange(sel[0], sel[1]); } catch (_){} } }
@@ -459,6 +460,97 @@
   // =====================================================================
   // BODY
   // =====================================================================
+  // ---------- body diagram ("Measurement map", new in 1.1.0) ----------
+  // Geometry from the design: a 358 x 372 box with the figure drawn at translate(91 16) scale(0.88). The figure column
+  // shows x 102..258 of that box (on narrow screens a little less, cropped evenly from both sides), so the leader lines
+  // start at the column's edge, right next to the labels. top: the label's top in px; its line leaves at top + 30, the
+  // middle of the value line, and ends on a dot on the site's tape band.
+  const BM_BODY = "M109.5 46.0C112.3 48.4 108.4 59.6 110.0 63.0C111.6 66.4 117.3 68.2 121.0 70.0C124.7 71.8 132.3 74.2 136.0 76.0C139.7 77.8 144.7 80.2 147.0 83.0C149.3 85.8 151.3 91.0 152.5 96.0C153.7 101.0 154.7 111.8 155.5 118.0C156.3 124.2 157.7 134.3 158.5 140.0C159.3 145.7 160.2 152.6 161.0 158.0C161.8 163.4 163.9 172.3 164.5 178.0C165.1 183.7 165.5 192.9 165.5 198.0C165.5 203.1 164.2 209.5 164.5 214.0C164.8 218.5 167.1 225.6 167.5 230.0C167.9 234.4 167.8 241.3 167.0 245.0C166.2 248.7 163.2 255.3 161.5 256.0C159.8 256.7 156.3 253.4 155.0 250.0C153.7 246.6 153.1 237.1 152.5 232.0C151.9 226.9 151.7 219.1 151.0 214.0C150.3 208.9 148.6 201.5 147.5 196.0C146.4 190.5 144.3 180.4 143.5 175.0C142.7 169.6 142.1 163.0 141.5 158.0C140.9 153.0 139.8 145.4 139.0 140.0C138.2 134.6 136.3 120.7 135.5 120.0C134.7 119.3 134.2 130.8 133.5 135.0C132.8 139.2 131.1 146.2 130.5 150.0C129.9 153.8 129.4 157.8 129.5 162.0C129.6 166.2 130.8 175.0 131.5 180.0C132.2 185.0 134.1 191.3 134.5 197.0C134.9 202.7 134.4 213.2 134.0 220.0C133.6 226.8 132.4 238.2 131.5 245.0C130.6 251.8 128.4 262.5 127.5 268.0C126.6 273.5 125.1 279.2 125.0 284.0C124.9 288.8 126.6 297.2 127.0 302.0C127.4 306.8 127.9 312.9 127.5 318.0C127.1 323.1 125.6 332.3 124.5 338.0C123.4 343.7 120.5 353.5 119.5 358.0C118.5 362.5 117.3 366.7 117.5 370.0C117.7 373.3 120.8 378.3 121.0 381.0C121.2 383.7 121.1 387.9 119.0 389.0C116.9 390.1 108.1 390.3 106.0 389.0C103.9 387.7 104.6 383.0 104.5 380.0C104.4 377.0 105.5 372.5 105.5 368.0C105.5 363.5 104.8 354.1 104.5 348.0C104.2 341.9 103.5 331.4 103.5 325.0C103.5 318.6 104.2 308.7 104.5 303.0C104.8 297.3 105.5 290.8 105.5 285.0C105.5 279.2 104.9 269.1 104.5 262.0C104.1 254.9 103.4 241.8 103.0 235.0C102.6 228.2 101.9 218.1 101.5 214.0C101.1 209.9 100.4 206.0 100.0 206.0C99.6 206.0 98.9 209.9 98.5 214.0C98.1 218.1 97.4 228.2 97.0 235.0C96.6 241.8 95.9 254.9 95.5 262.0C95.1 269.1 94.5 279.2 94.5 285.0C94.5 290.8 95.2 297.3 95.5 303.0C95.8 308.7 96.5 318.6 96.5 325.0C96.5 331.4 95.8 341.9 95.5 348.0C95.2 354.1 94.5 363.5 94.5 368.0C94.5 372.5 95.6 377.0 95.5 380.0C95.4 383.0 96.1 387.7 94.0 389.0C91.9 390.3 83.1 390.1 81.0 389.0C78.9 387.9 78.8 383.7 79.0 381.0C79.2 378.3 82.3 373.3 82.5 370.0C82.7 366.7 81.5 362.5 80.5 358.0C79.5 353.5 76.6 343.7 75.5 338.0C74.4 332.3 72.9 323.1 72.5 318.0C72.1 312.9 72.6 306.8 73.0 302.0C73.4 297.2 75.1 288.8 75.0 284.0C74.9 279.2 73.4 273.5 72.5 268.0C71.6 262.5 69.4 251.8 68.5 245.0C67.6 238.2 66.4 226.8 66.0 220.0C65.6 213.2 65.1 202.7 65.5 197.0C65.9 191.3 67.8 185.0 68.5 180.0C69.2 175.0 70.4 166.2 70.5 162.0C70.6 157.8 70.1 153.8 69.5 150.0C68.9 146.2 67.2 139.2 66.5 135.0C65.8 130.8 65.3 119.3 64.5 120.0C63.7 120.7 61.9 134.6 61.0 140.0C60.1 145.4 59.1 153.0 58.5 158.0C57.9 163.0 57.4 169.6 56.5 175.0C55.6 180.4 53.6 190.5 52.5 196.0C51.4 201.5 49.7 208.9 49.0 214.0C48.3 219.1 48.1 226.9 47.5 232.0C46.9 237.1 46.3 246.6 45.0 250.0C43.7 253.4 40.2 256.7 38.5 256.0C36.8 255.3 33.9 248.7 33.0 245.0C32.1 241.3 32.1 234.4 32.5 230.0C32.9 225.6 35.2 218.5 35.5 214.0C35.8 209.5 34.5 203.1 34.5 198.0C34.5 192.9 34.9 183.7 35.5 178.0C36.1 172.3 38.1 163.4 39.0 158.0C39.9 152.6 40.7 145.7 41.5 140.0C42.3 134.3 43.6 124.2 44.5 118.0C45.4 111.8 46.3 101.0 47.5 96.0C48.7 91.0 50.7 85.8 53.0 83.0C55.3 80.2 60.3 77.8 64.0 76.0C67.7 74.2 75.3 71.8 79.0 70.0C82.7 68.2 88.4 66.4 90.0 63.0C91.6 59.6 87.7 48.4 90.5 46.0C93.3 43.6 106.7 43.6 109.5 46.0Z";
+  const BM_GEO = {
+    neck:      {side: "r", top: 8,   dot: [187.5, 67],    bands: ["M90.3 58 Q100 62 109.7 58"]},
+    shoulders: {side: "l", top: 46,  dot: [133.2, 98.7],  bands: ["M48 94 Q100 104 152 94"]},
+    chest:     {side: "r", top: 58,  dot: [210.7, 112.8], bands: ["M64 110 Q100 118 136 110"]},
+    armFlex:   {side: "l", top: 98,  dot: [129.2, 126.9], bands: ["M43.4 126 Q53.4 131 63.4 126"]},
+    armRel:    {side: "r", top: 138, dot: [228.8, 126.9], bands: ["M136.6 126 Q146.6 131 156.6 126"]},
+    waist:     {side: "l", top: 162, dot: [152.9, 156.8], bands: ["M70.3 160 Q100 168 129.7 160"]},
+    thigh:     {side: "l", top: 212, dot: [150.1, 220.2], bands: ["M67.2 232 Q82.2 238 97.2 232", "M102.8 232 Q117.8 238 132.8 232"]},
+    calf:      {side: "l", top: 276, dot: [154.9, 294.1], bands: ["M72.6 316 Q84.3 320 96.1 316", "M103.9 316 Q115.7 320 127.4 316"]}
+  };
+  const BM_EST_TOP = 206, BM_LINE_DY = 30;
+  const bmWords = c => { const r = round1(c) || 0; return r > 0 ? `up ${fmt1(r)} since start` : r < 0 ? `down ${fmt1(-r)} since start` : "no change since start"; };
+  const bmChg = (c, growth) => c == null ? "" : `<span class="bm-chg${growth ? " g" : ""}">${fmtChange(c)}</span>`;
+  /** selKey: the measurement charted below (its site is shown pressed). empty: no measurements at all yet, so there is
+   *  no chart to pick for: the sites are plain buttons (no pressed state) that go to their field in the form below. */
+  function bodyMapHTML(selKey, empty){
+    const bm = L.bodyMap(); const est = bm.estimate;
+    const isOn = s => !empty && (s.keys.includes(selKey) || !!(s.sub && s.sub.key === selKey));
+    const btns = bm.sites.map(s => {
+      const g = BM_GEO[s.id]; const on = isOn(s);
+      const name = `${s.label}, ${s.value == null ? "not measured yet" : `${fmt1(s.value)} cm${s.change == null ? "" : ", " + bmWords(s.change)}`}`;
+      let sub = "", desc = "";
+      if (s.pair && s.value != null){
+        sub = `<span class="nw">L ${fmt1(s.left)} ·</span> <span class="nw">R ${fmt1(s.right)}</span>`;
+        desc = `Left ${s.left == null ? "not measured" : fmt1(s.left) + " cm"}, right ${s.right == null ? "not measured" : fmt1(s.right) + " cm"}.`;
+      }
+      if (s.sub){
+        sub = `<span class="nw">${esc(s.sub.label)} ${fmt1(s.sub.value)}</span>${s.sub.change == null ? "" : " " + bmChg(s.sub.change, s.sub.growth)}`;
+        desc = `Nipple to nipple ${fmt1(s.sub.value)} cm${s.sub.change == null ? "" : ", " + bmWords(s.sub.change)}.`;
+      }
+      return `<button type="button" class="bm-site ${g.side}" id="bm-${s.id}" data-meas="${s.key}"${empty ? "" : ` aria-pressed="${on}"`} style="--y:${g.top}px" aria-label="${esc(name)}"${desc ? ` aria-describedby="bm-${s.id}-d"` : ""}>`
+        + `<span class="bm-name">${esc(s.label)}</span><span class="bm-val"><b>${fmt1(s.value)}</b>${bmChg(s.change, s.growth)}</span>`
+        + `${sub ? `<span class="bm-sub">${sub}</span>` : ""}${desc ? `<span class="sr-only" id="bm-${s.id}-d">${esc(desc)}</span>` : ""}</button>`;
+    }).join("");
+    const bands = bm.sites.map(s => { const cls = `bm-band${s.growth ? "" : " n"}${isOn(s) ? " on" : ""}`; return BM_GEO[s.id].bands.map(d => `<path class="${cls}" d="${d}"/>`).join(""); }).join("");
+    const leads = bm.sites.map(s => { const g = BM_GEO[s.id]; const on = isOn(s) ? " on" : "";
+      return `<line class="bm-lead${on}" data-for="bm-${s.id}" x1="${g.side === "l" ? 102 : 258}" y1="${g.top + BM_LINE_DY}" x2="${g.dot[0]}" y2="${g.dot[1]}"/><circle class="bm-dot${s.growth ? "" : " n"}${on}" cx="${g.dot[0]}" cy="${g.dot[1]}" r="2.5"/>`; }).join("");
+    const sel = bm.sites.find(isOn);
+    const figLabel = `Front view of the body with ${bm.sites.length} tape sites, ${bm.measured ? `${bm.measured} measured` : "none measured yet"}${sel ? `. ${sel.label} is selected` : ""}.`;
+    const svg = `<svg class="bm-fig" viewBox="102 0 156 372" preserveAspectRatio="xMidYMid slice" role="img" aria-label="${esc(figLabel)}">`
+      + `<g transform="translate(91 16) scale(0.88)"><path class="bm-body" d="${BM_BODY}"/><ellipse class="bm-body" cx="100" cy="30" rx="17" ry="22"/>${bands}`
+      + `<circle class="bm-nip" cx="84" cy="112" r="2.2"/><circle class="bm-nip" cx="116" cy="112" r="2.2"/></g><g aria-hidden="true">${leads}</g></svg>`;
+    const ok = est.ok, ch = ok ? est.change : null;
+    const row = (label, v, unit, c, growth) => `<div><dt>${label}</dt><dd><b>${v == null ? "—" : fmt1(v) + unit}</b>${bmChg(c, growth)}</dd></div>`;
+    const estHTML = `<div class="bm-est" style="--y:${BM_EST_TOP}px"><dl>${row("Body fat, est.", ok ? est.bf : null, "%", ch ? ch.bf : null, false)}`
+      + `${row("Lean mass, lb", ok ? est.leanLb : null, "", ch ? ch.leanLb : null, true)}${row("FFMI", ok ? est.ffmi : null, "", ch ? ch.ffmi : null, true)}</dl></div>`;
+    const note = empty ? esc("Add your first measurements below to fill in the map.")
+      : ok ? `Body fat, lean mass and FFMI are tape estimates (US Navy method, from neck, waist and your <span class="nw">${fmtFtIn(est.heightCm).replace("′", '<span class="bm-ft">′</span>')}</span>). Trust the trend more than one reading.`
+      : esc(est.message + (/[.!?]$/.test(est.message) ? "" : "."));
+    return `<section class="bm" aria-label="Measurement map"><div class="bm-head"><span>Latest, cm</span><span class="bm-legend">+ change since start</span></div>
+      <div class="bmap">${svg}${btns}${estHTML}</div><p class="note" id="bmNote">${note}</p></section>`;
+  }
+  // The labels sit at the design's tops (--y), each leader line leaving level with its label's value. When the text is
+  // bigger than designed (the reader's own text size or spacing), a label moves down instead of running into the one
+  // above it, and the map and the figure's canvas grow to fit (--h; the figure keeps its scale), so every leader line
+  // still reaches its label. Runs after each render and whenever a label changes size.
+  const BM_H = 372;
+  let bmObs = null;
+  function layoutMap(){
+    const map = main.querySelector(".bmap"), fig = map && map.querySelector(".bm-fig"); if (!fig) return;
+    let bottom = BM_H;
+    if (getComputedStyle(fig).position !== "static"){                       // stacked: the grid flows by itself
+      for (const col of [".bm-site.l", ".bm-site.r, .bm-est"]){
+        let y = 0;
+        for (const el of map.querySelectorAll(col)){
+          const id = el.id.replace(/^bm-/, ""), top = Math.max(id ? BM_GEO[id].top : BM_EST_TOP, y);
+          el.style.setProperty("--y", top + "px");
+          y = top + el.offsetHeight;
+          const lead = id && map.querySelector(`.bm-lead[data-for="bm-${id}"]`), b = el.querySelector(".bm-val b");
+          if (lead && b){ const r = el.getBoundingClientRect(), v = b.getBoundingClientRect(); lead.setAttribute("y1", String(Math.round((top + v.top - r.top + v.height / 2) * 10) / 10)); }
+        }
+        bottom = Math.max(bottom, y);
+      }
+    }
+    const h = Math.ceil(bottom);
+    map.style.setProperty("--h", h + "px"); fig.setAttribute("viewBox", `102 0 156 ${h}`);
+  }
+  function watchMap(){
+    if (bmObs) bmObs.disconnect();
+    const map = main.querySelector(".bmap"); if (!map) return;
+    layoutMap();
+    if (typeof ResizeObserver !== "function") return;
+    if (!bmObs) bmObs = new ResizeObserver(() => layoutMap());
+    for (const el of map.querySelectorAll(".bm-site, .bm-est")) bmObs.observe(el);
+  }
   const photoUrl = p => { let u = S.urls.get(p.id); if (!u && p.blob){ u = URL.createObjectURL(p.blob); S.urls.set(p.id, u); } return u || ""; };
   function bodyHTML(){
     const t = todayStr(); const b = L.bwSorted(); const r = L.bwRate(28); const n = L.nutrition();
@@ -471,24 +563,28 @@
       ${b.length ? `<div class="chips" style="margin-top:6px">${b.slice(-5).reverse().map(x => `<span class="chip has-x">${esc(fmtDate(x.date))} <b>${x.lb}</b><button type="button" aria-label="Delete bodyweight for ${esc(fmtDate(x.date))}" data-del="bodyweight" data-id="${x.date}">×</button></span>`).join("")}</div>` : ""}
       ${b.length > 5 ? `<details style="margin-top:8px"><summary class="small">All ${b.length} weigh-ins</summary><div class="tbl-wrap"><table><thead><tr><th>Date</th><th class="num">lb</th><th class="x"><span class="sr-only">Delete</span></th></tr></thead><tbody>${b.slice().reverse().map(x => `<tr><td>${esc(fmtDay(x.date))}</td><td class="num">${x.lb}</td><td class="x"><button class="x-btn" type="button" aria-label="Delete bodyweight for ${esc(fmtDate(x.date))}" data-del="bodyweight" data-id="${x.date}">×</button></td></tr>`).join("")}</tbody></table></div></details>` : ""}</div>`;
     const m = L.measSorted(); const fm = m[0], lm = m[m.length - 1];
+    const key = ALL_MEAS.some(x => x[0] === S.measKey) ? S.measKey : "armFlexL"; const label = ALL_MEAS.find(x => x[0] === key)[1];
     out += `<h2>Measurements</h2>`;
     if (m.length){
       const signal = L.sizeSignal();
-      const key = MEAS.some(x => x[0] === S.measKey) ? S.measKey : "armFlexL"; const label = MEAS.find(x => x[0] === key)[1];
+      // Each line of the change chart starts from that measurement's own first value, so one added later (neck) still charts.
+      const base = k => { const r = m.find(x => x[k] != null); return r ? Number(r[k]) : null; };
+      const b0 = base(key), w0 = base("waist");
       out += `<div class="panel"><p class="small"><strong>Size signal:</strong> ${esc(signal)}</p>
-        <label for="measKey">Chart</label><select id="measKey" data-fresh="1">${MEAS.map(([k, l]) => `<option value="${k}" ${k === key ? "selected" : ""}>${l}</option>`).join("")}</select>
-        <div style="margin-top:10px">${m.length > 1 ? lineChart([{name: label + " change (cm)", color: "var(--pull)", points: m.filter(x => x[key] != null && fm[key] != null).map(x => ({x: x.date, y: round1(Number(x[key]) - Number(fm[key]))}))},
-          ...(key !== "waist" ? [{name: "Waist change (cm)", color: "var(--steel)", dash: true, points: m.filter(x => x.waist != null && fm.waist != null).map(x => ({x: x.date, y: round1(Number(x.waist) - Number(fm.waist))}))}] : [])], {label: label + " change over time"}) : `<div class="empty">Your change chart starts after your second measurement.</div>`}</div>
+        ${bodyMapHTML(key, false)}
+        <label for="measKey">Chart</label><select id="measKey" data-fresh="1">${ALL_MEAS.map(([k, l]) => `<option value="${k}" ${k === key ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <div style="margin-top:10px">${m.length > 1 ? lineChart([{name: label + " change (cm)", color: "var(--pull)", points: m.filter(x => x[key] != null && b0 != null).map(x => ({x: x.date, y: round1(Number(x[key]) - b0)}))},
+          ...(key !== "waist" ? [{name: "Waist change (cm)", color: "var(--steel)", dash: true, points: m.filter(x => x.waist != null && w0 != null).map(x => ({x: x.date, y: round1(Number(x.waist) - w0)}))}] : [])], {label: label + " change over time"}) : `<div class="empty">Your change chart starts after your second measurement.</div>`}</div>
         <div class="tbl-wrap" style="margin-top:8px"><table><thead><tr><th>cm</th><th class="num">Start</th><th class="num">Latest</th><th class="num">Change</th></tr></thead><tbody>
-        ${MEAS.map(([k, l, g]) => { const a = fm[k], z = lm[k]; if (a == null && z == null) return ""; const d = (a != null && z != null) ? round1(z - a) : null;
+        ${ALL_MEAS.map(([k, l, g]) => { const a = fm[k], z = lm[k]; if (a == null && z == null) return ""; const d = (a != null && z != null) ? round1(z - a) : null;
           return `<tr><td>${l}</td><td class="num">${a ?? "—"}</td><td class="num">${z ?? "—"}</td><td class="num ${d > 0 && g ? "up" : d > 0 && k === "waist" ? "down" : ""}">${d == null ? "—" : (d >= 0 ? "+" : "") + d}</td></tr>`; }).join("")}</tbody></table></div>
         <p class="note">Started ${esc(fmtDate(fm.date))}. Latest ${esc(fmtDate(lm.date))}.</p>
         <details style="margin-top:6px"><summary class="small">History: ${label} on each date (${m.length} date${m.length > 1 ? "s" : ""})</summary><div class="tbl-wrap"><table><thead><tr><th>Date</th><th class="num">${esc(label)} (cm)</th><th class="num">Values</th><th class="x"><span class="sr-only">Delete</span></th></tr></thead><tbody>
-        ${m.slice().reverse().map(x => `<tr><td>${esc(fmtDay(x.date))}</td><td class="num">${x[key] ?? "—"}</td><td class="num">${MEAS.filter(([k]) => x[k] != null).length}</td><td class="x"><button class="x-btn" type="button" aria-label="Delete measurements for ${esc(fmtDate(x.date))}" data-del="measurements" data-id="${x.date}">×</button></td></tr>`).join("")}</tbody></table></div></details></div>`;
-    }
+        ${m.slice().reverse().map(x => `<tr><td>${esc(fmtDay(x.date))}</td><td class="num">${x[key] ?? "—"}</td><td class="num">${ALL_MEAS.filter(([k]) => x[k] != null).length}</td><td class="x"><button class="x-btn" type="button" aria-label="Delete measurements for ${esc(fmtDate(x.date))}" data-del="measurements" data-id="${x.date}">×</button></td></tr>`).join("")}</tbody></table></div></details></div>`;
+    } else out += `<div class="panel">${bodyMapHTML(key, true)}</div>`;
     const last = lm || {};
     out += `<div class="panel"><h3>Add measurements</h3><p class="small muted">In cm, morning, before training. Leave blank anything you skip.</p>
-      <div class="grid2">${MEAS.map(([k, l]) => `<div><label for="m-${k}">${l}</label><input type="number" inputmode="decimal" step="any" id="m-${k}" placeholder="${last[k] ?? ""}"></div>`).join("")}</div>
+      <div class="grid2">${ALL_MEAS.map(([k, l]) => `<div><label for="m-${k}">${l}</label><input type="number" inputmode="decimal" step="any" id="m-${k}" placeholder="${last[k] ?? ""}"></div>`).join("")}</div>
       <div class="row nowrap" style="margin-top:10px"><input type="date" id="mDate" value="${t}" max="${t}" aria-label="Measurement date"><button class="btn" type="button" id="mSave">Save</button></div></div>`;
     // photos
     out += `<h2>Progress photos</h2>`;
@@ -640,6 +736,11 @@
   main.addEventListener("click", async e => {
     const tg = e.target;
     const go = tg.closest("[data-go]"); if (go){ goTo(go.dataset.go, {date: go.dataset.date, workout: go.dataset.workout}); return; }
+    const ms = tg.closest("[data-meas]");
+    if (ms){ S.measKey = ms.dataset.meas; saveUI();
+      // no measurements yet (no chart to pick for): go to that site's field in the form; it is charted once saved
+      if (!ms.hasAttribute("aria-pressed")){ const inp = document.getElementById("m-" + ms.dataset.meas); if (inp){ inp.scrollIntoView({block: "center"}); inp.focus({preventScroll: true}); } return; }
+      render(); return; }
     const add = tg.closest("[data-add]"); if (add){ logSet(add); return; }
     const stp = tg.closest("[data-step]"); if (stp){ stepInput(stp); return; }
     const rm = tg.closest("[data-rm]");
@@ -674,10 +775,10 @@
       case "mSave": {
         const d = pickDate($("#mDate").value); if (!d){ toast(BAD_DATE); return; }
         const cur = {...(D.meas.find(x => x.date === d) || {})}; let c = 0;
-        for (const [k] of MEAS){ const v = Number($("#m-" + k).value); if (v > 5 && v < 300){ cur[k] = round1(v); c++; } }
+        for (const [k] of ALL_MEAS){ const v = Number($("#m-" + k).value); if (v > 5 && v < 300){ cur[k] = round1(v); c++; } }
         if (!c){ toast("Enter at least one measurement."); return; }
         delete cur.date; delete cur.updatedAt;
-        if (save(() => Store.saveDated("measurements", d, cur), "Measurements saved.") !== undefined) MEAS.forEach(([k]) => { $("#m-" + k).value = ""; S.skip.add("m-" + k); });
+        if (save(() => Store.saveDated("measurements", d, cur), "Measurements saved.") !== undefined) ALL_MEAS.forEach(([k]) => { $("#m-" + k).value = ""; S.skip.add("m-" + k); });
         return;
       }
       case "fSave": {

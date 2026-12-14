@@ -1,4 +1,4 @@
-/* Coach v1.0.0 - styles. Colour tokens, type and components follow the original Coach artifact. */
+/* Coach v1.1.0 - styles. Colour tokens, type and components follow the original Coach artifact. */
 
 /* ---------- fonts (vendored, SIL OFL 1.1 - see fonts/OFL.txt) ---------- */
 @font-face{font-family:"Barlow";font-style:normal;font-weight:400;font-display:swap;src:url(../fonts/barlow-400.woff2) format("woff2")}
@@ -207,6 +207,46 @@ details>summary{padding:12px 0;cursor:pointer;min-height:44px}
 .kv{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;font-size:15px;align-items:baseline}
 .kv dt{color:var(--steel)} .kv dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 
+/* ---------- body diagram ("Measurement map" on the Body tab) ----------
+   Labels sit in two columns either side of the figure column (--fw wide, centred). Each label's top comes from the
+   page (--y) and matches the start of its leader line in the figure, so the columns are absolutely positioned. If the
+   reader's text is bigger than designed, app.js moves labels down instead of letting them overlap and grows the map (--h). */
+.bm{margin:12px 0 14px}
+.bm-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px;line-height:18px;font-weight:600;color:var(--steel);margin-bottom:2px}
+.bm-legend{color:var(--accent)}
+.bmap{--fw:clamp(136px,calc(100% - 168px),156px);position:relative;height:var(--h,372px);max-width:420px;margin:0 auto}
+.bm-fig{position:absolute;top:0;left:calc(50% - var(--fw) / 2);width:var(--fw);height:var(--h,372px);display:block;overflow:hidden}
+.bm-body{fill:var(--surface-2);stroke:var(--steel);stroke-width:1.25;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.bm-band{fill:none;stroke:var(--accent);stroke-width:2.5;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.bm-band.n{stroke:var(--steel);stroke-width:2;stroke-dasharray:4 3}
+.bm-band.on{stroke-width:4.5}
+.bm-band.n.on{stroke-width:3}
+.bm-nip{fill:var(--surface);stroke:var(--ink);stroke-width:1;vector-effect:non-scaling-stroke}
+.bm-lead{stroke:var(--steel);stroke-width:1;opacity:.75}
+.bm-lead.on{stroke:var(--accent);stroke-width:1.5;opacity:1}
+.bm-dot{fill:var(--accent)}
+.bm-dot.n{fill:var(--steel)}
+.bm-dot.on{r:3.5}
+.bm-site{position:absolute;top:var(--y);left:0;right:calc(50% + var(--fw) / 2);min-height:44px;margin:0;padding:4px 6px 4px 2px;border:0;border-radius:10px;background:none;color:var(--ink);text-align:right;cursor:pointer;line-height:1}
+.bm-site.r{left:calc(50% + var(--fw) / 2);right:0;padding:4px 2px 4px 6px;text-align:left}
+.bm-site>span{display:block}
+@media (hover:hover){.bm-site:hover{background:var(--surface-2)}}
+.bm-site[aria-pressed="true"]{background:var(--surface-2);box-shadow:inset -4px 0 0 var(--accent)}
+.bm-site.r[aria-pressed="true"]{box-shadow:inset 4px 0 0 var(--accent)}
+.bm-site[aria-pressed="true"] .bm-name{color:var(--ink);font-weight:600}
+.bm-name,.bm-est dt{font-size:12px;line-height:15px;font-weight:500;color:var(--steel)}
+.bm-site .bm-val,.bm-est dd{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:flex-end;gap:0 4px;margin:0;line-height:22px}
+.bm-site.r .bm-val,.bm-est dd{justify-content:flex-start}
+.bm-val b,.bm-est b{font:600 20px/22px "Barlow Condensed","Arial Narrow",sans-serif;color:var(--ink)}
+.bm-chg{font-size:12px;font-weight:600;color:var(--steel);white-space:nowrap}
+.bm-chg.g{color:var(--accent)}
+.bm-sub{font-size:12px;line-height:14px;color:var(--steel)}
+.bm-sub .nw{display:inline-block;white-space:normal}  /* "L 29.3 ·", "Nipples 19.2": kept on one line when they fit */
+.bm-est{position:absolute;top:var(--y);left:calc(50% + var(--fw) / 2);right:0;padding:8px 2px 0 8px;border-top:1px solid var(--line)}
+.bm-est dl{margin:0;display:grid;gap:6px}
+.bm .note{margin:2px 0 0}
+.bm-ft{letter-spacing:-.3em}  /* Barlow's prime is drawn on a wide advance; without this "5′9″" reads as "5′ 9″" */
+
 @media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 @media (max-width:360px){
   .big{font-size:38px}
@@ -218,6 +258,19 @@ details>summary{padding:12px 0;cursor:pointer;min-height:44px}
   #restSlot{padding:0 12px}
   .rest-bar .lbl{font-size:13px}
   .rest-bar .lbl-x{display:none}
+}
+/* body diagram on very narrow phones: the figure on top, then the sites in two columns */
+@media (max-width:349px){
+  .bmap{height:auto;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 8px}
+  .bm-fig{position:static;grid-column:1/-1;justify-self:center;width:113px;height:270px;margin:0 0 6px}
+  .bm-lead,.bm-dot{display:none}
+  /* top-aligned, so the two sites in a row line up whatever their heights; the left padding leaves room for the
+     selected bar, so selecting a site doesn't shift its text */
+  .bm-site,.bm-site.r{position:static;display:flex;flex-direction:column;justify-content:flex-start;padding:4px 6px 4px 10px;text-align:left}
+  .bm-site[aria-pressed="true"],.bm-site.r[aria-pressed="true"]{box-shadow:inset 4px 0 0 var(--accent)}
+  .bm-site .bm-val{justify-content:flex-start}
+  .bm-est{position:static;grid-column:1/-1;margin-top:6px;padding:8px 6px 0 10px}
+  .bm-est dl{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 8px}
 }
 /* landscape on a phone: give the content more of the short screen */
 @media (orientation:landscape) and (max-height:430px){

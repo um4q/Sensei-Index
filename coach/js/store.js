@@ -1,4 +1,4 @@
-/* Coach v1.0.0 - storage.
+/* Coach v1.1.0 - storage.
  *
  * JSON data lives in localStorage under namespaced keys (one key per collection, written atomically
  * with a single setItem). Progress photos are downscaled JPEG blobs in IndexedDB ("coach" / "photos").

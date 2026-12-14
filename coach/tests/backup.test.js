@@ -174,3 +174,131 @@ test("photos with damaged base64 are skipped as damaged, valid ones (padded or n
   // whatever isBase64 accepts, atob accepts too
   for (const s of ["QQ", "QUI", "Q U J D", "QUJD\n"]) assert.ok(C.isBase64(s) && typeof atob(s) === "string");
 });
+
+// ---------------------------------------------------------------------------
+// 1.1.0: neck in backups. Synthetic data only.
+// ---------------------------------------------------------------------------
+const TODAY = "2026-12-14";
+const noNeck = arr => arr.map(m => { const x = {...m}; delete x.neck; return x; });
+
+test("neck: export -> import keeps it (format stays 1), and Replace restores it exactly", () => {
+  const meas = [{date: "2026-11-30", neck: 38.1, waist: 86.4, armFlexL: 33, updatedAt: 5}, {date: "2026-12-14", neck: 38.4, updatedAt: 6}, {date: "2026-12-07", chest: 99}];
+  const out = C.buildBackup({profile: {heightCm: 177.8, sex: "male"}, sessions: {}, bw: [], meas, food: []}, [], new Date(Date.UTC(2026, 11, 14)));
+  assert.equal(out.format, 1);
+  assert.equal(out.version, "1.1.0");
+  assert.deepEqual(out.measurements.map(m => [m.date, m.neck]), [["2026-11-30", 38.1], ["2026-12-07", undefined], ["2026-12-14", 38.4]]);
+  const back = C.parseBackup(JSON.stringify(out), {today: TODAY});
+  assert.equal(back.ok, true);
+  assert.equal(back.counts.measurements, 3);
+  assert.deepEqual(Object.values(back.skipped), [0, 0, 0, 0, 0]);
+  const replaced = C.replaceData(back.data);
+  assert.deepEqual(replaced.meas.slice().sort((a, b) => a.date < b.date ? -1 : 1), meas.slice().sort((a, b) => a.date < b.date ? -1 : 1));
+  // and the map reads it back
+  const bm = C.makeLogic(replaced, {today: TODAY}).bodyMap();
+  assert.deepEqual([bm.sites[0].id, bm.sites[0].value, bm.sites[0].change], ["neck", 38.4, 0.3]);
+  // a date with only neck on it is a valid measurement record
+  assert.deepEqual(C.parseBackup({app: "coach", format: 1, measurements: [{date: "2026-12-01", neck: 37}]}, {today: TODAY}).data.measurements, [{date: "2026-12-01", neck: 37}]);
+});
+
+test("neck: Merge keeps it, field by field, and the newer record wins where both have neck", () => {
+  const inc = C.parseBackup({app: "coach", format: 1, measurements: [
+    {date: "2026-12-01", neck: 38, updatedAt: 2000},                          // phone has chest on this date
+    {date: "2026-12-07", neck: 39, waist: 85, updatedAt: 1000},               // phone's neck is newer
+    {date: "2026-12-10", neck: 38.6}]}, {today: TODAY}).data;               // new date
+  const cur = {profile: null, sessions: {}, bw: [], food: [], meas: [{date: "2026-12-01", chest: 99, updatedAt: 1500}, {date: "2026-12-07", neck: 38.2, updatedAt: 3000}]};
+  const m = C.mergeData(cur, inc).meas;
+  assert.deepEqual(m, [
+    {date: "2026-12-01", chest: 99, neck: 38, updatedAt: 2000},
+    {date: "2026-12-07", neck: 38.2, waist: 85, updatedAt: 3000},
+    {date: "2026-12-10", neck: 38.6}]);
+  // merging into an empty phone, then exporting, gives the same neck values back
+  const again = C.parseBackup(JSON.stringify(C.buildBackup(C.mergeData({profile: null, sessions: {}, bw: [], meas: [], food: []}, inc), [])), {today: TODAY});
+  assert.deepEqual(again.data.measurements.map(x => [x.date, x.neck]), [["2026-12-01", 38], ["2026-12-07", 39], ["2026-12-10", 38.6]]);
+});
+
+test("neck: damaged neck values are dropped like any other measurement", () => {
+  const r = C.parseBackup({app: "coach", format: 1, measurements: [
+    {date: "2026-12-01", neck: 0, waist: 80}, {date: "2026-12-02", neck: -38, waist: 80}, {date: "2026-12-03", neck: "abc", waist: 80},
+    {date: "2026-12-04", neck: 1000, waist: 80}, {date: "2026-12-05", neck: true, waist: 80}, {date: "2026-12-06", neck: null},
+    {date: "2026-12-07", neck: "38.5"}]}, {today: TODAY});
+  assert.deepEqual(r.data.measurements.map(m => [m.date, m.neck]), [["2026-12-01", undefined], ["2026-12-02", undefined], ["2026-12-03", undefined],
+    ["2026-12-04", undefined], ["2026-12-05", undefined], ["2026-12-07", 38.5]]);
+  assert.equal(r.skipped.measurements, 1, "a record with nothing but a bad neck is skipped");
+});
+
+test("an old backup without neck imports as before (sample fixture)", () => {
+  const r = C.parseBackup(FIXTURE);
+  assert.deepEqual(r.data.measurements, [{date: "2026-10-05", armFlexL: 33.5, armFlexR: 33.8, waist: 80, chest: 95}]);
+  assert.ok(!("neck" in r.data.measurements[0]));
+  const L = C.makeLogic(C.replaceData(r.data), {today: TODAY});
+  assert.equal(L.bodyMap().sites.find(s => s.id === "neck").value, null);
+  assert.equal(L.bodyEstimate().reason, "sex");
+});
+
+// The real 1.0.0 parser from git history (or COACH_V100_LOGIC), to check that backups import exactly as they did in 1.0.0.
+function loadV100(){
+  const vm = require("node:vm");
+  let src = null;
+  if (process.env.COACH_V100_LOGIC) src = fs.readFileSync(process.env.COACH_V100_LOGIC, "utf8");
+  else {
+    try {
+      const {execFileSync} = require("node:child_process");
+      const git = (...a) => execFileSync("git", a, {cwd: path.join(__dirname, ".."), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1 << 26});
+      for (const h of git("log", "--format=%H", "--", "js/logic.js").split("\n").filter(Boolean)){
+        const s = git("show", `${h}:./js/logic.js`);
+        if (s.includes('const VERSION = "1.0.0"')){ src = s; break; }
+      }
+    } catch (_){}
+  }
+  if (!src) return null;
+  const box = {module: {exports: {}}};
+  vm.runInNewContext(src, box, {filename: "logic-1.0.0.js"});
+  return box.module.exports;
+}
+const V100 = loadV100();
+const v100Opts = {skip: V100 ? false : "needs git history with Coach 1.0.0 (or COACH_V100_LOGIC=path/to/1.0.0/logic.js)"};
+const plain = v => structuredClone(v);   // a main-realm copy of a result from the 1.0.0 sandbox
+
+function rngB(seed){ return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+/** A random old-style (1.0.0) backup: MEAS keys only, with duplicates, damaged values and unknown keys. */
+function oldBackup(R){
+  const pick = a => a[Math.floor(R() * a.length)], int = (a, b) => a + Math.floor(R() * (b - a + 1));
+  const day = () => C.addDays("2026-09-01", int(0, 110));
+  const val = () => pick([Math.round((20 + R() * 90) * 10) / 10, Math.round((20 + R() * 90) * 10) / 10, 0, -5, "33.5", "", null, true, 5000]);
+  const measurements = Array.from({length: int(0, 8)}, () => { const m = {date: R() < 0.05 ? "2026-02-30" : day()};
+    for (const [k] of C.MEAS) if (R() < 0.6) m[k] = val(); if (R() < 0.1) m.hips = 95; if (R() < 0.4) m.updatedAt = int(1, 9); return m; });
+  const bodyweight = Array.from({length: int(0, 5)}, () => ({date: day(), lb: pick([150, 151.2, 0, "152"]), ...(R() < 0.5 ? {updatedAt: int(1, 9)} : {})}));
+  const food = Array.from({length: int(0, 4)}, () => ({date: day(), kcal: pick([2400, 0, "2600"]), protein: pick([140, null, -1])}));
+  const sessions = Array.from({length: int(0, 3)}, () => ({date: day(), workout: pick(C.WORKOUTS), entries: [{ex: "Hammer curl", sets: [{w: 15, r: int(0, 12)}]}], ...(R() < 0.5 ? {updatedAt: int(1, 9)} : {})}));
+  const profile = R() < 0.7 ? {heightCm: pick([null, 175, "180", 0]), sex: pick([null, "male", "female", "x"]), startWeightLb: pick([150, 0]), targets: R() < 0.5 ? {"Hammer curl": {w: 20, date: day()}} : {}} : undefined;
+  return {app: "coach", format: 1, exportedAt: "2026-12-13T08:00:00.000Z", profile, sessions, bodyweight, measurements, food};
+}
+
+test("old backups import exactly as in Coach 1.0.0 (parse, Merge, Replace, export)", v100Opts, (t) => {
+  assert.equal(V100.VERSION, "1.0.0");
+  const cases = [JSON.parse(FIXTURE)];
+  const R = rngB(20261214);
+  for (let i = 0; i < 300; i++) cases.push(oldBackup(R));
+  let measured = 0;
+  for (const [i, b] of cases.entries()){
+    const text = JSON.stringify(b);
+    const now = plain(V100.parseBackup(text, {today: TODAY})), mine = C.parseBackup(text, {today: TODAY});
+    assert.deepEqual(mine, now, `backup ${i}: parse differs from 1.0.0`);
+    if (!mine.ok) continue;
+    measured += mine.counts.measurements;
+    const cur = C.parseBackup(JSON.stringify(oldBackup(R)), {today: TODAY});
+    const curData = cur.ok ? C.replaceData(cur.data) : {profile: null, sessions: {}, bw: [], meas: [], food: []};
+    assert.deepEqual(C.mergeData(curData, mine.data), plain(V100.mergeData(curData, mine.data)), `backup ${i}: merge differs`);
+    assert.deepEqual(C.replaceData(mine.data), plain(V100.replaceData(mine.data)), `backup ${i}: replace differs`);
+    const at = new Date(Date.UTC(2026, 11, 14));
+    const a = C.buildBackup(C.replaceData(mine.data), [], at), z = plain(V100.buildBackup(C.replaceData(mine.data), [], at));
+    assert.deepEqual({...a, version: null}, {...z, version: null}, `backup ${i}: export differs`);
+  }
+  assert.ok(measured > 300, `only ${measured} measurement records compared`);
+  // A 1.1.0 backup with neck differs from what 1.0.0 reads only by neck (1.0.0 drops it).
+  const withNeck = {app: "coach", format: 1, measurements: [{date: "2026-12-01", neck: 38, waist: 80}, {date: "2026-12-02", neck: 38.2}, {date: "2026-12-03", chest: 99}]};
+  const mine = C.parseBackup(withNeck, {today: TODAY}), old = plain(V100.parseBackup(withNeck, {today: TODAY}));
+  assert.deepEqual(noNeck(mine.data.measurements.filter(m => Object.keys(m).some(k => k !== "date" && k !== "neck"))), old.data.measurements);
+  assert.equal(mine.counts.measurements, 3); assert.equal(old.counts.measurements, 2);
+  t.diagnostic(`${cases.length} old-style backups (${measured} measurement records) parse, merge, replace and export as in 1.0.0`);
+});

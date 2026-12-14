@@ -1,4 +1,4 @@
-/* Coach v1.0.0 - pure training logic (no DOM). Runs in the browser and in Node.
+/* Coach v1.1.0 - pure training logic (no DOM). Runs in the browser and in Node.
  *
  * Browser: exposes globalThis.CoachLogic.
  * Node:    const CoachLogic = require("./js/logic.js");
@@ -8,14 +8,14 @@
  *   state = { profile, sessions, bw, meas, food }   (read live on every call, so it may be mutated)
  *     profile  : object or null (merged over DEFAULT_PROFILE)
  *     sessions : { [id]: {date, workout, entries:[{ex, sets:[{w,r,t}]}], updatedAt} }  (an array also works)
- *     bw       : [{date, lb}]           meas: [{date, <MEAS key>: cm}]        food: [{date, kcal, protein}]
+ *     bw       : [{date, lb}]           meas: [{date, <ALL_MEAS key>: cm}]    food: [{date, kcal, protein}]
  *
  * The constants and calculations are ported unchanged from the original Coach artifact.
  */
 (function (root) {
   "use strict";
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.0";
 
   // ---------- program (unchanged) ----------
   const GROUP = {"Push A":"push","Push B":"push","Pull A":"pull","Pull B":"pull","Legs A":"legs","Legs B":"legs"};
@@ -79,6 +79,30 @@
   const MODES = ["bulk","maintain","cut"];
   const MODE_DESC = {bulk:"Eat about 300 calories above maintenance to build muscle with minimal fat.", maintain:"Eat at maintenance. Good for recomposition while you learn the lifts.", cut:"Eat about 450 calories below maintenance to lose fat while keeping muscle."};
 
+  // ---------- new in 1.1.0: neck, the body diagram and tape estimates ----------
+  // MEAS above stays exactly as in the original. The app lists, saves, cleans, merges and exports ALL_MEAS;
+  // everything ported from the original (sizeSignal) keeps using MEAS.
+  const MEAS_EXTRA = [["neck","Neck",false]];
+  const ALL_MEAS = MEAS.concat(MEAS_EXTRA);
+  /** Sites on the body diagram, top to bottom. keys: one key, or [left, right] for a pair. The first key is the one
+   *  the chart picker selects. sub: a second value shown under the site (chest: nipple to nipple). */
+  const MAP_SITES = [
+    {id:"neck", label:"Neck", keys:["neck"]},
+    {id:"shoulders", label:"Shoulders", keys:["shoulders"]},
+    {id:"chest", label:"Chest", keys:["chest"], sub:{key:"nipple", label:"Nipples"}},
+    {id:"armFlex", label:"Arm flexed", keys:["armFlexL","armFlexR"]},
+    {id:"armRel", label:"Arm relaxed", keys:["armRelL","armRelR"]},
+    {id:"waist", label:"Waist", keys:["waist"]},
+    {id:"thigh", label:"Thigh", keys:["thighL","thighR"]},
+    {id:"calf", label:"Calf", keys:["calfL","calfR"]}];
+  const EST_MSG = {
+    sex: "Set your sex in Settings for a body-fat estimate",
+    female: "The tape estimate here uses the men’s formula. For women it also needs hips, which Coach doesn’t track yet.",
+    height: "Add your height in Settings for a body-fat estimate",
+    tape: "Add neck and waist for a body-fat estimate",
+    check: "Check neck and waist"};
+  const LB_KG = 0.45359237;
+
   // ---------- helpers (unchanged) ----------
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const pad = n => String(n).padStart(2,"0");
@@ -101,6 +125,25 @@
   const sessionId = (date, workout) => `${date}_${slug(workout)}`;
   const e1rm = (w, r) => w * (1 + r/30);
   const P0 = profile => ({...DEFAULT_PROFILE, ...(profile||{})});
+
+  // ---------- body diagram helpers (new in 1.1.0) ----------
+  /** One decimal, or "—" when there is no value. */
+  const fmt1 = v => v == null || !isFinite(Number(v)) ? "—" : round1(Number(v)).toFixed(1);
+  /** A change with one decimal: "+1.2", "−0.4" (a real minus sign) or "±0.0". */
+  const fmtChange = v => { const r = round1(Number(v)) || 0; return r > 0 ? "+" + r.toFixed(1) : r < 0 ? "−" + (-r).toFixed(1) : "±0.0"; };
+  /** Height in cm as feet and inches, e.g. 177.8 -> "5′10″". */
+  const fmtFtIn = cm => { const t = Math.round(Number(cm) / 2.54); return `${Math.floor(t / 12)}′${t % 12}″`; };
+  /** US Navy tape method, men's formula, in inches: 86.010·log10(waist − neck) − 70.041·log10(height) + 36.76.
+   *  Takes cm. Returns body fat in % (not rounded), or null when it can't be worked out: sex isn't "male",
+   *  a value is missing, or the waist isn't bigger than the neck. */
+  function navyBodyFat({waistCm, neckCm, heightCm, sex} = {}){
+    if (sex !== "male") return null;
+    const w = Number(waistCm) / 2.54, n = Number(neckCm) / 2.54, h = Number(heightCm) / 2.54;
+    if (!(w > 0 && n > 0 && h > 0) || !(w > n)) return null;
+    return 86.010 * Math.log10(w - n) - 70.041 * Math.log10(h) + 36.76;
+  }
+  /** Fat-free mass index: lean mass in kg / (height in m)². */
+  const ffmiOf = (leanLb, heightCm) => Number(leanLb) * LB_KG / Math.pow(Number(heightCm) / 100, 2);
 
   function setsText(sets){
     const groups = [];
@@ -268,6 +311,72 @@
         wch > gAvg && wch > 0.5 ? "Waist is growing faster than your muscles. Ease calories back slightly." : "Changes are small so far. Keep training hard and eating to target.";
     }
 
+    // ----- body diagram and tape estimates (Body tab, new in 1.1.0) -----
+    const cmOf = v => { if (v == null || v === "" || typeof v === "boolean") return null; const n = Number(v); return n > 0 && n < 1000 ? n : null; };
+    // One decimal as shown, with halves rounded up despite float noise ((33.4 + 33.5) / 2 shows 33.5, not 33.4).
+    // Changes are worked out from the shown values, so the numbers on screen always add up.
+    const shown = v => v == null ? null : Math.round(v * 10 + 1e-7) / 10;
+    const diff = (a, b) => a == null || b == null ? null : round1(shown(a) - shown(b));
+    /** A site's value on one date: its key, or for a pair the mean of L and R (whichever exists when only one does). */
+    function siteAt(rec, keys){
+      if (keys.length === 1) return cmOf(rec[keys[0]]);
+      const l = cmOf(rec[keys[0]]), r = cmOf(rec[keys[1]]);
+      return l != null && r != null ? (l + r) / 2 : l != null ? l : r;
+    }
+    /** Dates (oldest first) on which a site has a value. */
+    function siteSeries(keys){ return measSorted().map(m => ({m, v: siteAt(m, keys)})).filter(x => x.v != null); }
+    /** Bodyweight for a date: the closest entry on or before it, else the nearest after it, else the start weight. */
+    function bwNear(date){
+      const b = bwSorted(); let before = null, after = null;
+      for (const x of b){ if (x.date <= date) before = x; else if (!after) after = x; }
+      const e = before || after;
+      if (e) return {lb: Number(e.lb), date: e.date};
+      const s = Number(P().startWeightLb); return {lb: s > 0 ? s : null, date: null};
+    }
+    /** Tape estimate from one measurement date, or null when the result is out of range (below 2% or above 60%). */
+    function estimateAt(m, heightCm, sex){
+      const bf = navyBodyFat({waistCm: cmOf(m.waist), neckCm: cmOf(m.neck), heightCm, sex});
+      if (bf == null || !(bf >= 2 && bf <= 60)) return null;
+      const bw = bwNear(m.date); const leanLb = bw.lb > 0 ? bw.lb * (1 - bf / 100) : null;
+      return {date: m.date, bf, leanLb, ffmi: leanLb != null ? ffmiOf(leanLb, heightCm) : null, bwLb: bw.lb, bwDate: bw.date, neckCm: cmOf(m.neck), waistCm: cmOf(m.waist)};
+    }
+    /** Body fat %, lean mass (lb) and FFMI from the latest date that has both neck and waist (men's formula only).
+     *  {ok:true, date, bf, leanLb, ffmi, change:{bf, leanLb, ffmi}|null, ...} or {ok:false, reason, message}. */
+    function bodyEstimate(){
+      const p = P(); const sex = p.sex; const h = cmOf(p.heightCm);
+      const no = reason => ({ok: false, reason, message: EST_MSG[reason]});
+      if (sex == null || sex === "") return no("sex");
+      if (sex !== "male") return no("female");
+      if (h == null) return no("height");
+      const both = measSorted().filter(m => cmOf(m.neck) != null && cmOf(m.waist) != null);
+      if (!both.length) return no("tape");
+      const z = estimateAt(both[both.length - 1], h, sex);
+      if (!z) return no("check");
+      const a = both.length >= 2 ? estimateAt(both[0], h, sex) : null;
+      return {ok: true, date: z.date, startDate: a ? a.date : null, heightCm: h, neckCm: z.neckCm, waistCm: z.waistCm, bwLb: z.bwLb, bwDate: z.bwDate,
+        bf: shown(z.bf), leanLb: shown(z.leanLb), ffmi: shown(z.ffmi),
+        change: a ? {bf: diff(z.bf, a.bf), leanLb: diff(z.leanLb, a.leanLb), ffmi: diff(z.ffmi, a.ffmi)} : null};
+    }
+    /** Everything the body diagram shows. Per site: the latest value (the most recent date that has it; a pair shows
+     *  the mean of L and R on that date) and the change since the earliest date that has it (null with one value).
+     *  Values are rounded to one decimal and changes are the difference of the rounded values; null means not measured yet. */
+    function bodyMap(){
+      const growthOf = k => !!(ALL_MEAS.find(x => x[0] === k) || [])[2];
+      const sites = MAP_SITES.map(s => {
+        const ser = siteSeries(s.keys); const first = ser[0], last = ser[ser.length - 1];
+        const o = {id: s.id, label: s.label, key: s.keys[0], keys: s.keys.slice(), pair: s.keys.length === 2, growth: growthOf(s.keys[0]),
+          value: last ? shown(last.v) : null, change: ser.length > 1 ? diff(last.v, first.v) : null,
+          date: last ? last.m.date : null, startDate: first ? first.m.date : null, count: ser.length};
+        if (o.pair){ const l = last ? cmOf(last.m[s.keys[0]]) : null, rr = last ? cmOf(last.m[s.keys[1]]) : null;
+          o.left = shown(l); o.right = shown(rr); }
+        if (s.sub){ const ss = siteSeries([s.sub.key]); const a = ss[0], z = ss[ss.length - 1];
+          o.sub = z ? {key: s.sub.key, label: s.sub.label, growth: growthOf(s.sub.key), value: shown(z.v), change: ss.length > 1 ? diff(z.v, a.v) : null, date: z.m.date} : null; }
+        return o;
+      });
+      const m = measSorted();
+      return {sites, measured: sites.filter(s => s.value != null).length, date: m.length ? m[m.length - 1].date : null, estimate: bodyEstimate()};
+    }
+
     // ----- weekly sets (Progress tab, unchanged) -----
     function weeklySets(){
       const weeks = {}; for (const s of sessionsSorted()){ const d = parseYmd(s.date); d.setDate(d.getDate() - ((d.getDay()+6)%7)); const k = ymd(d); weeks[k] = (weeks[k]||0) + s.entries.reduce((a,e)=>a+e.sets.length,0); }
@@ -371,7 +480,7 @@
     }
 
     return { P, todayStr, planFor, nextPlanned, sessionsSorted, getSession, exHistory, suggestion, isPR,
-      bwSorted, currentBW, bwRate, nutrition, measSorted, foodSorted, foodOn, sizeSignal, weeklySets,
+      bwSorted, currentBW, bwRate, nutrition, measSorted, foodSorted, foodOn, sizeSignal, bodyMap, bodyEstimate, bwNear, weeklySets,
       loggedOn, setsLoggedOn, weekStart, weekSummary, streak, lastPlannedBefore, recentPRs, reminderDue, tips, buildICS };
   }
 
@@ -440,7 +549,7 @@
     const out = {date: x.date}; const u = num(x.updatedAt); if (u > 0) out.updatedAt = u;
     if (kind === "bodyweight"){ const lb = num(x.lb); if (!(lb > 0 && lb < 1500)) return null; out.lb = lb; return out; }
     if (kind === "food"){ const k = num(x.kcal); if (!(k > 0 && k < 20000)) return null; out.kcal = k; const pr = num(x.protein); out.protein = pr >= 0 ? pr : null; return out; }
-    if (kind === "measurements"){ let c = 0; for (const [k] of MEAS){ const v = num(x[k]); if (v > 0 && v < 1000){ out[k] = v; c++; } } return c ? out : null; }
+    if (kind === "measurements"){ let c = 0; for (const [k] of ALL_MEAS){ const v = num(x[k]); if (v > 0 && v < 1000){ out[k] = v; c++; } } return c ? out : null; }
     return null;
   }
   /** Same rule as atob() (forgiving base64): ASCII whitespace ignored, padding optional, nothing outside A-Z a-z 0-9 + /. */
@@ -541,8 +650,9 @@
       profile: P0(d.profile), sessions, bodyweight: byDate(d.bw), measurements: byDate(d.meas), food: byDate(d.food), photos: photos || []};
   }
 
-  const api = { VERSION, GROUP, PROGRAM, WORKOUTS, EX_INFO, ALL_EX, WEEKDAY_PLAN, MEAS, DEFAULT_PROFILE, ACT, MODES, MODE_DESC, MONTHS, DAYS,
+  const api = { VERSION, GROUP, PROGRAM, WORKOUTS, EX_INFO, ALL_EX, WEEKDAY_PLAN, MEAS, MEAS_EXTRA, ALL_MEAS, MAP_SITES, EST_MSG, DEFAULT_PROFILE, ACT, MODES, MODE_DESC, MONTHS, DAYS,
     esc, pad, ymd, parseYmd, addDays, daysBetween, fmtDate, fmtDay, round1, fmtW, slug, isDate, isRealDate, isBase64, fmtRest, railColor, sessionId, e1rm, setsText, lineChart,
+    fmt1, fmtChange, fmtFtIn, navyBodyFat, ffmiOf,
     profileOf: P0, makeLogic, parseBackup, mergeData, replaceData, buildBackup, cleanProfile };
   root.CoachLogic = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

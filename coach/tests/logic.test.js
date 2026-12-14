@@ -10,7 +10,7 @@ const withSessions = (list, profile) => { const st = empty(); st.profile = profi
 
 test("exports for browser and Node", () => {
   assert.equal(typeof globalThis.CoachLogic, "object");
-  assert.equal(C.VERSION, "1.0.0");
+  assert.equal(C.VERSION, "1.1.0");
   assert.deepEqual(C.WORKOUTS, ["Push A", "Pull A", "Legs A", "Push B", "Pull B", "Legs B"]);
   assert.equal(C.MEAS.length, 12);
   assert.equal(C.DEFAULT_PROFILE.startWeightLb, 110);
@@ -612,4 +612,296 @@ test("tips: the 'missed session' tip carries its date and workout (Open Workout 
   st.sessions["2026-11-30_push-a"] = sess("2026-11-30", "Push A", [{ex: "Lateral raise", sets: [{w: 10, r: 12}]}]);
   const tip = C.makeLogic(st, {today: "2026-12-04"}).tips({}).find(t => t.id === "missed");
   assert.deepEqual({tab: tip.tab, date: tip.date, workout: tip.workout}, {tab: "train", date: "2026-12-02", workout: "Legs A"});
+});
+
+// ---------------------------------------------------------------------------
+// 1.1.0: neck, the body diagram ("Measurement map") and the tape estimates. Synthetic data only.
+// ---------------------------------------------------------------------------
+// The original artifact's MEAS, copied by hand: it must never change (the parity test also checks it against the file).
+const ORIGINAL_MEAS = [
+  ["armFlexL", "Arm flexed L", true], ["armFlexR", "Arm flexed R", true], ["armRelL", "Arm relaxed L", true], ["armRelR", "Arm relaxed R", true],
+  ["chest", "Chest", true], ["nipple", "Nipple to nipple", false], ["shoulders", "Shoulders", true], ["waist", "Waist", false],
+  ["thighL", "Thigh L", true], ["thighR", "Thigh R", true], ["calfL", "Calf L", true], ["calfR", "Calf R", true]];
+/** Independent oracle for the US Navy men's formula (inches), so the tests don't only re-run the app's own code. */
+const navyOracle = (waistCm, neckCm, heightCm) => 86.010 * Math.log10(waistCm / 2.54 - neckCm / 2.54) - 70.041 * Math.log10(heightCm / 2.54) + 36.76;
+const MSG = {   // the spec's wording; the app may use curly apostrophes and adds a full stop in the UI
+  sex: "Set your sex in Settings for a body-fat estimate",
+  female: "The tape estimate here uses the men's formula. For women it also needs hips, which Coach doesn't track yet.",
+  height: "Add your height in Settings for a body-fat estimate",
+  tape: "Add neck and waist for a body-fat estimate",
+  check: "Check neck and waist"};
+const straight = s => String(s).replace(/[’‘]/g, "'");
+const site = (bm, id) => bm.sites.find(s => s.id === id);
+const mapOf = (meas, profile, bw) => C.makeLogic({...empty(), profile: profile || null, meas, bw: bw || []}, {today: "2026-12-14"}).bodyMap();
+const estOf = (meas, profile, bw) => C.makeLogic({...empty(), profile: profile || null, meas, bw: bw || []}, {today: "2026-12-14"}).bodyEstimate();
+const MALE = {heightCm: 177.8, sex: "male", startWeightLb: 150};
+
+test("1.1.0: MEAS is the original's, ALL_MEAS = MEAS + neck, and every measurement has a place on the map", () => {
+  assert.deepEqual(C.MEAS, ORIGINAL_MEAS);
+  assert.deepEqual(C.MEAS_EXTRA, [["neck", "Neck", false]]);
+  assert.deepEqual(C.ALL_MEAS, [...ORIGINAL_MEAS, ["neck", "Neck", false]]);
+  assert.equal(C.MEAS.length, 12, "building ALL_MEAS didn't change MEAS");
+  assert.notEqual(C.ALL_MEAS, C.MEAS);
+  // Each ALL_MEAS key is shown by exactly one site (as one of its keys or as its small line), and nothing else is.
+  const onMap = C.MAP_SITES.flatMap(s => [...s.keys, ...(s.sub ? [s.sub.key] : [])]);
+  assert.deepEqual(onMap.slice().sort(), C.ALL_MEAS.map(m => m[0]).sort());
+  assert.deepEqual(C.MAP_SITES.map(s => s.id), ["neck", "shoulders", "chest", "armFlex", "armRel", "waist", "thigh", "calf"]);
+  assert.deepEqual(C.MAP_SITES.map(s => s.label), ["Neck", "Shoulders", "Chest", "Arm flexed", "Arm relaxed", "Waist", "Thigh", "Calf"]);
+  assert.equal(C.VERSION, "1.1.0");
+});
+
+test("1.1.0: sizeSignal ignores neck (it still uses the original MEAS)", () => {
+  const sig = meas => C.makeLogic({...empty(), meas}, {today: "2026-12-14"}).sizeSignal();
+  const base = [{date: "2026-11-01", armFlexL: 30, waist: 70}, {date: "2026-12-01", armFlexL: 30.1, waist: 70.2}];
+  const withNeck = [{...base[0], neck: 30}, {...base[1], neck: 45}];        // a big neck change would swing the growth average if it counted
+  assert.equal(sig(base), "Changes are small so far. Keep training hard and eating to target.");
+  assert.equal(sig(withNeck), sig(base));
+});
+
+test("1.1.0: fmt1, fmtChange (signed, real minus, ±0.0) and fmtFtIn", () => {
+  assert.equal(C.fmt1(null), "—"); assert.equal(C.fmt1(undefined), "—"); assert.equal(C.fmt1(NaN), "—");
+  assert.equal(C.fmt1(29.4), "29.4"); assert.equal(C.fmt1(30), "30.0"); assert.equal(C.fmt1(104.56), "104.6");
+  assert.equal(C.fmtChange(1.2), "+1.2");
+  assert.equal(C.fmtChange(-0.4), "−0.4");
+  assert.equal(C.fmtChange(0), "±0.0");
+  assert.equal(C.fmtChange(-0.04), "±0.0", "rounds to zero: no '−0.0'");
+  assert.equal(C.fmtChange(0.04), "±0.0");
+  assert.equal(C.fmtChange(12), "+12.0");
+  assert.equal(C.fmtChange(0.6000000000000014), "+0.6");
+  assert.equal(C.fmtFtIn(177.8), "5′10″");
+  assert.equal(C.fmtFtIn(175), "5′9″");
+  assert.equal(C.fmtFtIn(182.88), "6′0″");
+  assert.equal(C.fmtFtIn(152.4), "5′0″");
+  assert.equal(C.fmtFtIn(170.18), "5′7″");
+});
+
+test("1.1.0: navyBodyFat reference case 86.36 / 38.1 / 177.8 cm, male = 17.5 %", () => {
+  const bf = C.navyBodyFat({waistCm: 86.36, neckCm: 38.1, heightCm: 177.8, sex: "male"});
+  assert.ok(Math.abs(bf - 17.5) <= 0.1, `got ${bf}`);
+  assert.ok(Math.abs(bf - navyOracle(86.36, 38.1, 177.8)) < 1e-9);
+  assert.ok(Math.abs(C.navyBodyFat({waistCm: 88.9, neckCm: 38.1, heightCm: 177.8, sex: "male"}) - 19.429) < 0.001);
+  // not worked out: men's formula only, every value needed, waist must be bigger than the neck
+  for (const sex of ["female", null, undefined, "", "Male"]) assert.equal(C.navyBodyFat({waistCm: 86.36, neckCm: 38.1, heightCm: 177.8, sex}), null, String(sex));
+  assert.equal(C.navyBodyFat({waistCm: 38.1, neckCm: 38.1, heightCm: 177.8, sex: "male"}), null, "waist = neck");
+  assert.equal(C.navyBodyFat({waistCm: 37, neckCm: 38.1, heightCm: 177.8, sex: "male"}), null, "waist < neck");
+  assert.equal(C.navyBodyFat({neckCm: 38.1, heightCm: 177.8, sex: "male"}), null);
+  assert.equal(C.navyBodyFat({waistCm: 86.36, heightCm: 177.8, sex: "male"}), null);
+  assert.equal(C.navyBodyFat({waistCm: 86.36, neckCm: 38.1, sex: "male"}), null);
+  assert.equal(C.navyBodyFat({waistCm: "abc", neckCm: 38.1, heightCm: 177.8, sex: "male"}), null);
+  assert.equal(C.navyBodyFat(), null);
+});
+
+test("1.1.0: ffmiOf = lean kg / (height m)²", () => {
+  assert.ok(Math.abs(C.ffmiOf(150, 180) - 150 * 0.45359237 / 3.24) < 1e-9);
+  assert.equal(C.round1(C.ffmiOf(150, 180)), 21);
+  assert.equal(C.round1(C.ffmiOf(131.97906336429722, 177.8)), 18.9);
+});
+
+// Synthetic measurements over four dates; not every key on every date, given out of order, plus junk the map must ignore.
+const MAP_MEAS = [
+  {date: "2026-11-16", armFlexL: 33.4, armFlexR: 33.5, waist: 80.6, chest: 95.8},
+  {date: "2026-11-02", armFlexL: 33.0, armFlexR: 33.2, armRelL: 30.1, armRelR: 30.3, chest: 95.0, nipple: 20.1, shoulders: 112.0, waist: 80.0, thighR: 55.4, calfL: 36.0, calfR: 36.2},
+  {date: "2026-12-07", armRelL: 30.6, armRelR: 30.9, waist: 79.6, chest: 96.6, nipple: 20.3, calfL: 36.0, calfR: 36.2},
+  {date: "2026-11-30", armFlexL: 33.9, thighL: 55.9, calfR: 36.6, chest: null, shoulders: "", nipple: 0},
+  {date: "not-a-date", chest: 140, neck: 50},
+  {date: "2026-12-10", shoulders: -3, waist: "abc", thighL: true}];
+
+test("1.1.0: bodyMap latest and earliest per site, pairs, sub line, single values and never measured", () => {
+  const bm = mapOf(MAP_MEAS);
+  assert.deepEqual(bm.sites.map(s => s.id), ["neck", "shoulders", "chest", "armFlex", "armRel", "waist", "thigh", "calf"]);
+  const pick = s => ({value: s.value, change: s.change, date: s.date, startDate: s.startDate, count: s.count});
+  // never measured: no value, no change
+  assert.deepEqual(pick(site(bm, "neck")), {value: null, change: null, date: null, startDate: null, count: 0});
+  // one value only (the "" on 11-30 and -3 on 12-10 don't count): no change shown
+  assert.deepEqual(pick(site(bm, "shoulders")), {value: 112, change: null, date: "2026-11-02", startDate: "2026-11-02", count: 1});
+  // latest = the most recent date that has the key (chest: null on 11-30 is skipped); change = latest - earliest
+  assert.deepEqual(pick(site(bm, "chest")), {value: 96.6, change: 1.6, date: "2026-12-07", startDate: "2026-11-02", count: 3});
+  // waist went down: a negative change; "abc" on 12-10 is ignored
+  assert.deepEqual(pick(site(bm, "waist")), {value: 79.6, change: -0.4, date: "2026-12-07", startDate: "2026-11-02", count: 3});
+  // pair: mean of L and R when both exist, else the side that exists; the change compares the shown means
+  const af = site(bm, "armFlex");
+  assert.deepEqual(pick(af), {value: 33.9, change: 0.8, date: "2026-11-30", startDate: "2026-11-02", count: 3});   // 33.9 (L only) - 33.1
+  assert.deepEqual([af.left, af.right, af.pair, af.key, af.keys], [33.9, null, true, "armFlexL", ["armFlexL", "armFlexR"]]);
+  // pair with both sides, rounded mean: (30.6 + 30.9) / 2 = 30.75 shows 30.8, (30.1 + 30.3) / 2 = 30.2, change +0.6 (not 0.6000000000000014)
+  const ar = site(bm, "armRel");
+  assert.deepEqual(pick(ar), {value: 30.8, change: 0.6, date: "2026-12-07", startDate: "2026-11-02", count: 2});
+  assert.deepEqual([ar.left, ar.right], [30.6, 30.9]);
+  // pair measured one side at a time: R only first (55.4), then L only (55.9); thighL: true on 12-10 is ignored
+  const th = site(bm, "thigh");
+  assert.deepEqual(pick(th), {value: 55.9, change: 0.5, date: "2026-11-30", startDate: "2026-11-02", count: 2});
+  assert.deepEqual([th.left, th.right], [55.9, null]);
+  // back to the same mean: change 0, shown as ±0.0 (not hidden)
+  const cf = site(bm, "calf");
+  assert.deepEqual(pick(cf), {value: 36.1, change: 0, date: "2026-12-07", startDate: "2026-11-02", count: 3});
+  assert.equal(C.fmtChange(cf.change), "±0.0");
+  // chest's small line: nipple to nipple, its own latest/earliest (the 0 on 11-30 isn't a value)
+  assert.deepEqual(site(bm, "chest").sub, {key: "nipple", label: "Nipples", growth: false, value: 20.3, change: 0.2, date: "2026-12-07"});
+  // growth flags follow ALL_MEAS: neck, waist (and nipples) are neutral
+  assert.deepEqual(bm.sites.map(s => [s.id, s.growth]), [["neck", false], ["shoulders", true], ["chest", true], ["armFlex", true], ["armRel", true], ["waist", false], ["thigh", true], ["calf", true]]);
+  assert.equal(bm.measured, 7);
+  assert.equal(bm.date, "2026-12-10", "the latest dated record, even one with nothing usable in it");
+  // the same answers whatever order the records are stored in
+  assert.deepEqual(mapOf(MAP_MEAS.slice().reverse()), bm);
+});
+
+test("1.1.0: bodyMap pairs: one side only ever, the other side added later, and a rounding half-way mean", () => {
+  let bm = mapOf([{date: "2026-11-01", calfR: 36.4}, {date: "2026-11-15", calfR: 36.9}]);
+  assert.deepEqual([site(bm, "calf").value, site(bm, "calf").change, site(bm, "calf").left, site(bm, "calf").right], [36.9, 0.5, null, 36.9]);
+  // earliest date has only L, the latest has both: start = L, latest = mean
+  bm = mapOf([{date: "2026-11-01", armFlexL: 33}, {date: "2026-11-15", armFlexL: 33.4, armFlexR: 33.5}]);
+  assert.deepEqual([site(bm, "armFlex").value, site(bm, "armFlex").change], [33.5, 0.5]);       // (33.4 + 33.5) / 2 = 33.45 shows 33.5
+  // one date only: a value but no change, also for a pair
+  bm = mapOf([{date: "2026-11-01", thighL: 55, thighR: 56}]);
+  assert.deepEqual([site(bm, "thigh").value, site(bm, "thigh").change, site(bm, "thigh").count], [55.5, null, 1]);
+  // neck on its own dates
+  bm = mapOf([{date: "2026-11-01", neck: 37.5}, {date: "2026-11-08", waist: 80}, {date: "2026-11-15", neck: 37.1}]);
+  assert.deepEqual([site(bm, "neck").value, site(bm, "neck").change, site(bm, "neck").key, site(bm, "neck").pair], [37.1, -0.4, "neck", false]);
+});
+
+test("1.1.0: bodyMap with no measurements: every site '—', no estimate numbers", () => {
+  const bm = mapOf([]);
+  assert.equal(bm.measured, 0); assert.equal(bm.date, null);
+  for (const s of bm.sites){ assert.equal(s.value, null, s.id); assert.equal(s.change, null, s.id); assert.equal(s.count, 0, s.id); }
+  assert.equal(site(bm, "chest").sub, null, "no nipples line when never measured");
+  assert.deepEqual([site(bm, "armFlex").left, site(bm, "armFlex").right], [null, null]);
+  assert.equal(bm.estimate.ok, false);
+  // state that isn't an array is treated as empty
+  assert.equal(C.makeLogic({profile: null, meas: null}, {today: "2026-12-14"}).bodyMap().measured, 0);
+});
+
+test("1.1.0: estimate guards and their messages", () => {
+  const ok = [{date: "2026-12-07", neck: 38.1, waist: 86.36}];
+  const msg = (meas, profile) => { const e = estOf(meas, profile); assert.equal(e.ok, false); assert.equal(e.message, C.EST_MSG[e.reason]); return [e.reason, straight(e.message)]; };
+  assert.deepEqual(msg(ok, null), ["sex", MSG.sex], "default profile: sex not set");
+  assert.deepEqual(msg(ok, {...MALE, sex: ""}), ["sex", MSG.sex]);
+  assert.deepEqual(msg(ok, {...MALE, sex: "female"}), ["female", MSG.female]);
+  assert.deepEqual(msg(ok, {...MALE, sex: "other"}), ["female", MSG.female], "anything not male gets the men's-formula note");
+  assert.deepEqual(msg(ok, {...MALE, heightCm: null}), ["height", MSG.height]);
+  assert.deepEqual(msg(ok, {...MALE, heightCm: 0}), ["height", MSG.height]);
+  assert.deepEqual(msg([], MALE), ["tape", MSG.tape]);
+  assert.deepEqual(msg([{date: "2026-12-07", waist: 86.36}], MALE), ["tape", MSG.tape], "no neck");
+  assert.deepEqual(msg([{date: "2026-12-07", neck: 38.1}], MALE), ["tape", MSG.tape], "no waist");
+  assert.deepEqual(msg([{date: "2026-12-01", neck: 38.1}, {date: "2026-12-07", waist: 86.36}], MALE), ["tape", MSG.tape], "neck and waist must be on the same date");
+  assert.deepEqual(msg([{date: "2026-12-07", neck: 38.1, waist: 38.1}], MALE), ["check", MSG.check], "waist = neck");
+  assert.deepEqual(msg([{date: "2026-12-07", neck: 40, waist: 38}], MALE), ["check", MSG.check], "waist < neck");
+  assert.ok(navyOracle(70, 40, 177.8) < 2);
+  assert.deepEqual(msg([{date: "2026-12-07", neck: 40, waist: 70}], MALE), ["check", MSG.check], "below 2 %");
+  assert.ok(navyOracle(190, 35, 177.8) > 60);
+  assert.deepEqual(msg([{date: "2026-12-07", neck: 35, waist: 190}], MALE), ["check", MSG.check], "above 60 %");
+  // the latest date with both decides: a good earlier date doesn't hide a bad latest one
+  assert.deepEqual(msg([{date: "2026-12-01", neck: 38.1, waist: 86.36}, {date: "2026-12-07", neck: 40, waist: 39}], MALE), ["check", MSG.check]);
+  // with several things missing, the first in this order: sex, female, height, tape
+  assert.deepEqual(msg([], {sex: null, heightCm: null}), ["sex", MSG.sex]);
+  assert.deepEqual(msg([], {sex: "female", heightCm: null}), ["female", MSG.female]);
+  assert.deepEqual(msg([], {sex: "male", heightCm: null}), ["height", MSG.height]);
+});
+
+test("1.1.0: estimate reference values: 17.5 %, lean mass from the weigh-in on or before, FFMI", () => {
+  const bw = [{date: "2026-11-01", lb: 158}, {date: "2026-11-20", lb: 160}, {date: "2026-12-20", lb: 170}, {date: "bad", lb: 1}, {date: "2026-12-06", lb: 0}];
+  const e = estOf([{date: "2026-12-07", neck: 38.1, waist: 86.36, chest: 99}], MALE, bw);
+  assert.equal(e.ok, true);
+  assert.equal(e.bf, 17.5);
+  assert.deepEqual([e.date, e.bwLb, e.bwDate, e.neckCm, e.waistCm, e.heightCm], ["2026-12-07", 160, "2026-11-20", 38.1, 86.36, 177.8]);
+  const lean = 160 * (1 - navyOracle(86.36, 38.1, 177.8) / 100);                  // 131.98
+  assert.equal(e.leanLb, 132);
+  assert.ok(Math.abs(e.leanLb - lean) <= 0.05);
+  assert.equal(e.ffmi, 18.9);
+  assert.ok(Math.abs(e.ffmi - lean * 0.45359237 / (1.778 * 1.778)) <= 0.05);
+  assert.equal(e.change, null, "one date with neck and waist: no change");
+  assert.equal(e.startDate, null);
+  assert.deepEqual(mapOf([{date: "2026-12-07", neck: 38.1, waist: 86.36}], MALE, bw).estimate, e, "bodyMap carries the same estimate");
+});
+
+test("1.1.0: lean mass bodyweight: closest on or before the date, else the nearest after, else the start weight", () => {
+  const meas = [{date: "2026-12-07", neck: 38.1, waist: 86.36}];
+  const bf = navyOracle(86.36, 38.1, 177.8);
+  const leanFor = lb => Math.round(lb * (1 - bf / 100) * 10) / 10;
+  const L = bw => C.makeLogic({...empty(), profile: MALE, meas, bw}, {today: "2026-12-14"});
+  // the same day counts as "on or before"
+  let e = L([{date: "2026-12-06", lb: 150}, {date: "2026-12-07", lb: 151}, {date: "2026-12-08", lb: 152}]).bodyEstimate();
+  assert.deepEqual([e.bwLb, e.bwDate, e.leanLb], [151, "2026-12-07", leanFor(151)]);
+  // the closest one before wins over an older one and over a closer one after
+  e = L([{date: "2026-12-08", lb: 155}, {date: "2026-11-01", lb: 140}, {date: "2026-12-01", lb: 148}]).bodyEstimate();
+  assert.deepEqual([e.bwLb, e.bwDate, e.leanLb], [148, "2026-12-01", leanFor(148)]);
+  // nothing on or before: the nearest after
+  e = L([{date: "2026-12-20", lb: 157}, {date: "2026-12-09", lb: 153}]).bodyEstimate();
+  assert.deepEqual([e.bwLb, e.bwDate, e.leanLb], [153, "2026-12-09", leanFor(153)]);
+  // no weigh-ins at all (damaged ones don't count): the profile's start weight
+  e = L([{date: "2026-12-01", lb: 0}, {date: "nope", lb: 150}]).bodyEstimate();
+  assert.deepEqual([e.bwLb, e.bwDate, e.leanLb], [150, null, leanFor(150)]);
+  e = C.makeLogic({...empty(), profile: {heightCm: 177.8, sex: "male"}, meas}, {today: "2026-12-14"}).bodyEstimate();
+  assert.deepEqual([e.bwLb, e.leanLb], [110, leanFor(110)], "the default start weight");
+  assert.equal(e.ffmi, C.round1(C.ffmiOf(110 * (1 - bf / 100), 177.8)));
+  // bwNear on its own
+  const N = L([{date: "2026-11-10", lb: 149}, {date: "2026-11-20", lb: 150}]);
+  assert.deepEqual(N.bwNear("2026-11-20"), {lb: 150, date: "2026-11-20"});
+  assert.deepEqual(N.bwNear("2026-11-19"), {lb: 149, date: "2026-11-10"});
+  assert.deepEqual(N.bwNear("2026-11-01"), {lb: 149, date: "2026-11-10"});
+  assert.deepEqual(N.bwNear("2027-01-01"), {lb: 150, date: "2026-11-20"});
+});
+
+test("1.1.0: estimate change only with two or more dates that have both neck and waist", () => {
+  const bw = [{date: "2026-11-01", lb: 158}, {date: "2026-11-20", lb: 160}];
+  const first = {date: "2026-11-02", neck: 38.1, waist: 88.9};       // 19.4 %, 158 lb
+  const last = {date: "2026-12-07", neck: 38.1, waist: 86.36};       // 17.5 %, 160 lb
+  // a neck-only and a waist-only date in between don't count as "both"
+  const between = [{date: "2026-11-10", neck: 37}, {date: "2026-11-25", waist: 95}];
+  const e = estOf([last, ...between, first], MALE, bw);
+  assert.equal(e.ok, true);
+  assert.deepEqual([e.date, e.startDate, e.bf, e.leanLb, e.ffmi], ["2026-12-07", "2026-11-02", 17.5, 132, 18.9]);
+  const bf1 = navyOracle(88.9, 38.1, 177.8), lean1 = 158 * (1 - bf1 / 100);
+  assert.deepEqual([C.round1(bf1), C.round1(lean1), C.round1(C.ffmiOf(lean1, 177.8))], [19.4, 127.3, 18.3]);
+  // changes are the differences of the shown values: 17.5 - 19.4, 132.0 - 127.3, 18.9 - 18.3
+  assert.deepEqual(e.change, {bf: -1.9, leanLb: 4.7, ffmi: 0.6});
+  // only one date with both (the others have one or the other): no change
+  assert.equal(estOf([last, ...between], MALE, bw).change, null);
+  // three dates: still against the earliest
+  const mid = {date: "2026-11-20", neck: 38.5, waist: 87};
+  assert.deepEqual(estOf([first, mid, last], MALE, bw).change, {bf: -1.9, leanLb: 4.7, ffmi: 0.6});
+});
+
+test("PARITY 1.1.0: MEAS still equals the original's, and neck in the data changes nothing ported from it", parityOpts, (t) => {
+  const O = loadOriginal(ORIG);
+  assert.deepEqual(canon(C.MEAS), canon(O.api.MEAS), "MEAS differs from the original");
+  assert.deepEqual(canon(ORIGINAL_MEAS), canon(O.api.MEAS), "the hand copy in this file differs from the original");
+  assert.deepEqual(canon(C.ALL_MEAS.slice(0, O.api.MEAS.length)), canon(O.api.MEAS));
+  assert.ok(!O.api.MEAS.some(m => m[0] === "neck"), "the original has no neck");
+  const N = Math.min(Number(process.env.COACH_PARITY_N || 400), 200);
+  const seed = Number(process.env.COACH_SEED || 20261213) + 7777;
+  let withNeck = 0;
+  for (let i = 0; i < N; i++){
+    const fx = makeFixture(rng(seed + i)); const R = rng(seed * 3 + i);
+    for (const m of fx.data.meas) if (R() < 0.7){ m.neck = Math.round((33 + R() * 10) * 10) / 10; withNeck++; }
+    const json = JSON.stringify(fx.data);
+    O.load(json);
+    const L = C.makeLogic(JSON.parse(json), {today: fx.today});
+    assert.deepEqual(canon(L.measSorted()), canon(O.api.measSorted()), `fixture ${i}: measSorted`);
+    const sig = /<strong>Size signal:<\/strong> (.*?)<\/p>/.exec(O.api.bodyHTML());
+    const mine = L.sizeSignal();
+    assert.equal(mine == null ? null : C.esc(mine), sig ? sig[1] : null, `fixture ${i}: size signal with neck in the data`);
+    assert.deepEqual(canon(L.nutrition()), canon(O.api.nutrition()), `fixture ${i}: nutrition`);
+  }
+  assert.ok(withNeck > 100, `only ${withNeck} records with neck`);
+  t.diagnostic(`MEAS parity; ${N} fixtures with ${withNeck} neck values: size signal, measSorted and nutrition unchanged`);
+});
+
+test("1.1.0 everywhere the version appears; README documents what's new, neck and the estimates", () => {
+  const fs = require("node:fs"), path = require("node:path");
+  const read = f => fs.readFileSync(path.join(__dirname, "..", f), "utf8");
+  assert.equal(JSON.parse(read("package.json")).version, "1.1.0");
+  assert.match(read("sw.js"), /^const VERSION = "1\.1\.0";$/m);
+  assert.match(read("sw.js"), /^const CACHE = "coach-v" \+ VERSION;$/m);
+  for (const f of ["js/logic.js", "js/app.js", "js/store.js", "css/app.css", "sw.js"]) assert.match(read(f).split("\n")[0], /^\/\* Coach v1\.1\.0 - /, f);
+  // no file still claims 1.0.0
+  for (const f of ["package.json", "sw.js", "js/logic.js", "js/app.js", "js/store.js", "css/app.css", "index.html", "manifest.webmanifest"]) assert.doesNotMatch(read(f), /1\.0\.0/, f);
+  // Settings > About shows the logic's VERSION
+  assert.match(read("js/app.js"), /Coach v\$\{(esc\()?VERSION\)?\}/);
+  const md = read("README.md");
+  assert.match(md, /^# Coach v1\.1\.0$/m);
+  const news = md.slice(md.indexOf("## What's new in 1.1.0"), md.indexOf("\n## ", md.indexOf("## What's new in 1.1.0") + 5));
+  assert.ok(news.length > 200, "a What's new in 1.1.0 section");
+  assert.match(news, /neck/i); assert.match(news, /body fat/i); assert.match(news, /lean mass/i); assert.match(news, /FFMI/);
+  assert.match(md, /86\.010 × log10\(waist − neck\) − 70\.041 × log10\(height\) \+ 36\.76/, "the formula");
+  assert.match(md, /format: 1/);
+  assert.match(md, /coach-v1\.1\.0/);
 });
