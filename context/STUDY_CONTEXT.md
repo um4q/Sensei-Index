@@ -25,6 +25,11 @@ Paste or attach this file at the start of a new study chat.
 **INST2361 Instrumentation Engineering I**
 - Section 5: oil and gas overview (upstream/midstream/downstream, wells, batteries, metering, transport, leak detection).
 
+**CNTR 2371 Process Control I**
+- Section 7: frequency analysis (Bode plots, bandwidth, phase and gain margin; first order, integrating, dead time, FOPDT, IPDT).
+- Section 8: closed loop response and stability (ultimate gain K_cu, P-only control of integrating, first order and dead time processes).
+- 51-page study guide for Sections 7–8 made (80/20 page, formula sheet, worked answers to every end-of-section question).
+
 **Earlier:** Liquid Analyzers Part B/C (study guide and cheat sheet made).
 
 ## Final-semester project: INST3450 Technical Report
